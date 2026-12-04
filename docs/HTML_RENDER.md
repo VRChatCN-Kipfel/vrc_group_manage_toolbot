@@ -5,7 +5,7 @@
 ## 📁 目录结构
 
 ```text
-vrc-group-manage-toolbot/
+VRChat-Group-Instance-Manage/
 ├── assets/
 │   ├── css/          # CSS 模板文件 (.j2)
 │   └── templates/    # HTML 模板文件 (.j2)

@@ -1,5 +1,23 @@
 # 测试状态
 
+## 离线启动回归测试
+
+在仓库根目录，使用已安装项目依赖的 Python 环境执行：
+
+```bash
+python -B -m unittest discover -s tests -p test_startup.py -v
+```
+
+Windows 上可直接使用项目虚拟环境：
+
+```powershell
+.venv/Scripts/python.exe -B -m unittest discover -s tests -p test_startup.py -v
+```
+
+这组测试校验 TOML、真实 NoneBot 配置解析器、库插件依赖声明，以及命令行/ASGI 入口的初始化顺序、插件失败中止和客户端关闭。入口测试替换框架、服务器及业务模块；配置解析测试替换插件加载边界。不会读取 `.env`、访问真实运行数据、启动服务器、启动调度器或请求 VRChat。
+
+这些测试不等于全量集成测试。下方为历史人工测试记录，本轮没有重新验证；根目录的 `test_config.py` 会导入真实服务并写配置，不包含在上述离线测试范围内。
+
 ## 已完成测试 ✅
 
 ### 认证模块

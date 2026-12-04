@@ -9,3 +9,11 @@ __pycache__/
 *.log
 .venv/
 .kilo/
+
+# 本地文档
+/utils/README.md
+
+# 测试与渲染缓存
+.pytest_cache/
+test_output_*.png
+cache/

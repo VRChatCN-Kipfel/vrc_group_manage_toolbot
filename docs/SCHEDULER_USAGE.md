@@ -2,6 +2,8 @@
 
 本文档介绍如何在项目中使用 `SchedulerService` 来管理定时任务。
 
+服务只能在 `nonebot.init()` 之后导入。命令行与 ASGI 统一由 `bot.py` 初始化；服务包使用 `require()` 声明库插件依赖，不依赖 TOML 中的书写顺序。调度器生命周期由 `nonebot-plugin-apscheduler` 自行管理，默认 `APSCHEDULER_AUTOSTART=true`；设为 `false` 时不会自动运行。不要同时注册手动和自动启停钩子。
+
 ## 目录
 
 - [简介](#简介)

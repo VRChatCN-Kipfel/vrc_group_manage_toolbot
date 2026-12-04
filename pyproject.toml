@@ -14,8 +14,6 @@ dependencies = [
 
 [tool.nonebot]
 plugin_dirs = ["plugins"]
-builtin_plugins = ["echo", "single_session"]
-plugins = ["nonebot-plugin-htmlkit", "nonebot_plugin_apscheduler"]
 
 [tool.nonebot.adapters]
 nonebot-adapter-onebot = [
@@ -24,7 +22,7 @@ nonebot-adapter-onebot = [
 "@local" = []
 
 [tool.nonebot.plugins]
-"@local" = []
+"@local" = ["nonebot.plugins.echo", "nonebot.plugins.single_session"]
 nonebot-plugin-localstore = ["nonebot_plugin_localstore"]
 nonebot-plugin-htmlkit = ["nonebot_plugin_htmlkit"]
 nonebot_plugin_apscheduler = ["nonebot_plugin_apscheduler"]

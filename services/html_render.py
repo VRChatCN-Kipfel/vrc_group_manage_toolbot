@@ -11,6 +11,10 @@ from nonebot import logger
 import aiofiles
 import json
 
+from nonebot import require
+
+require("nonebot_plugin_htmlkit")
+
 from nonebot_plugin_htmlkit import (
     text_to_pic,
     md_to_pic,

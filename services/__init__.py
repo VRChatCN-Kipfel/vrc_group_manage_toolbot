@@ -1,3 +1,9 @@
+from nonebot import require
+
+# 插件加载顺序不固定：在服务初始化及创建存储前声明库插件依赖。
+require("nonebot_plugin_localstore")
+require("nonebot_plugin_apscheduler")
+
 from .api_guard import ApiGuard, api_guard
 from .permission import PermissionLevel, get_permission_level, check_vrc_group_role, check_command_permission
 from .message_utils import format_success, format_error, format_query_result, send_long_message

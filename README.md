@@ -19,7 +19,7 @@
 ### 1. 安装依赖
 
 ```bash
-pip install nonebot2[aiohttp,fastapi,httpx,websockets] nonebot-adapter-onebot nonebot-plugin-localstore nonebot-plugin-htmlkit
+pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0"
 ```
 
 ### 2. 配置环境变量
@@ -43,12 +43,19 @@ NICKNAME=["Bot昵称"]
 
 ### 3. 启动 Bot
 
+在仓库根目录执行（`pyproject.toml` 所在目录）：
+
 ```bash
-cd vrc-group-manage-toolbot
 python run.py
 ```
 
-看到 `Uvicorn running on http://127.0.0.1:40796` 即启动成功。
+旧目录布局升级时，请将原 `vrc-group-manage-toolbot/` 下的本地环境配置和 `data/` 一并迁移到仓库根目录，并将启动工作目录改为仓库根目录。不要覆盖或丢弃已有登录及绑定数据。
+
+`python bot.py` 使用同一套初始化逻辑；ASGI 部署可使用 `bot:app`，同样必须以仓库根目录作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
+
+调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。不要再为同一调度器重复注册启停钩子。
+
+看到 `Uvicorn running on http://127.0.0.1:40796` 表示服务器已启动，监听地址以实际环境配置为准。
 
 ### 4. 配置 NapCatQQ
 
@@ -151,8 +158,8 @@ python run.py
 
 ## 项目结构
 
-```
-vrc-group-manage-toolbot/
+```text
+VRChat-Group-Instance-Manage/
 ├── bot.py                  # Bot 入口
 ├── run.py                  # 开发启动脚本
 ├── pyproject.toml          # 项目配置
