@@ -10,8 +10,10 @@ from nonebot.typing import T_State
 
 from utils import get_vrc_client
 from services.authorization import authorize
+from services.group_target import resolve_group_target
+from services.vrc_adapter import call_vrc
 from services.group_config import group_config_store
-from services.message_utils import format_success, format_error, send_long_message
+from services.message_utils import authorize_bounded, format_success, format_error, send_long_message
 from services.global_config import global_config
 
 
@@ -32,19 +34,33 @@ async def handle_bindgroup(bot: Bot, event: GroupMessageEvent | PrivateMessageEv
     else:
         explicit_qq = parts[1] if len(parts) == 2 else None
         if len(parts) not in {1, 2}:
-            await bindgroup_cmd.finish("用法：#bindgroup <grp_目标> [QQ群] / unbind [QQ群]")
+            await bindgroup_cmd.finish("用法：#bindgroup <grp_标识/短码/群链接> [QQ群] / unbind [QQ群]")
     qq_group = explicit_qq or (str(event.group_id) if isinstance(event, GroupMessageEvent) else None)
     if not qq_group or not qq_group.isdecimal():
         await bindgroup_cmd.finish("请指定目标 QQ 群号；群聊中可省略以使用来源群")
     config = group_config_store.get(qq_group)
     old_target = config.default_vrc_group
-    target = parts[0] if operation == "bind" else old_target
-    allowed, error_msg = await authorize(
+    target = old_target
+    if operation == "bind":
+        try:
+            target = await resolve_group_target(bot, event, parts[0], target_qq_group_id=qq_group)
+        except (ValueError, PermissionError) as error:
+            await bindgroup_cmd.finish(str(error))
+    allowed, error_msg = await authorize_bounded(
         bot, event, "bindgroup_read" if operation == "read" else "bindgroup_manage",
         target_group_id=target, target_qq_group_id=qq_group,
     )
     if not allowed:
         await bindgroup_cmd.finish(error_msg)
+    if operation == "bind":
+        ok, group, error = await call_vrc(bot, event, "bindgroup_manage", target,
+                                        "get_group", target, target_qq_group_id=qq_group)
+        if not ok or not group or group.id != target:
+            await bindgroup_cmd.finish(format_error(error or "群目标未确认，未修改绑定"))
+        allowed, error_msg = await authorize_bounded(bot, event, "bindgroup_manage",
+            target_group_id=target, expected_group_id=target, target_qq_group_id=qq_group)
+        if not allowed:
+            await bindgroup_cmd.finish(error_msg)
     current = group_config_store.get(qq_group)
     if current.default_vrc_group != old_target:
         await bindgroup_cmd.finish("检查期间默认目标已变化，请重新操作")

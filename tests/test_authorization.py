@@ -64,6 +64,29 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual([call.args[2] for call in self.query.call_args_list],
                          ["vrc.access.blocked", "vrc.group.kick"])
 
+    def test_lookup_node_private_and_no_local_public_allow(self):
+        self.assertIn("vrc.group.lookup", self.nodes)
+        self.assertTrue(self.check("group_lookup", PrivateEvent())[0])
+        self.assertEqual([c.args[2] for c in self.query.call_args_list], ["vrc.access.blocked", "vrc.group.lookup"])
+        self.query.reset_mock()
+        self.query.side_effect = [self.result(False), self.result(False)]
+        self.assertFalse(self.check("group_lookup", PrivateEvent())[0])
+        self.query.side_effect = [self.result(True)]
+        self.assertFalse(self.check("group_lookup", PrivateEvent())[0])
+        async def bounded_checks():
+            spec = importlib.util.spec_from_file_location("services.offline_bounded_lookup", ROOT / "services/message_utils.py")
+            messages = importlib.util.module_from_spec(spec); spec.loader.exec_module(messages)
+            lifecycle = messages.DeliveryLifecycle(timeout=.1)
+            with patch.dict(sys.modules, {"services.authorization": self.auth}):
+                for decisions, expected in (([self.result(False), self.result(True)], True),
+                                            ([self.result(True)], False),
+                                            ([self.result(False), self.result(False)], False)):
+                    self.query.side_effect = decisions
+                    self.assertEqual((await lifecycle.authorize(self.bot, PrivateEvent(), "group_lookup", target_qq_group_id="987"))[0], expected)
+            await lifecycle.close()
+            self.assertFalse(lifecycle.tasks)
+        asyncio.run(bounded_checks())
+
     def test_restriction_and_faults_deny(self):
         cases = [
             [self.result(True)],
@@ -88,7 +111,10 @@ class AuthorizationTests(unittest.TestCase):
         import ast
         tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
         function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "select_target")
-        namespace = {"resolve_target": self.auth.resolve_target, "authorize": self.auth.authorize}
+        async def resolve_group_target(bot, event, explicit):
+            return self.auth.resolve_target(event, explicit)
+        namespace = {"resolve_group_target": resolve_group_target, "authorize_bounded": self.auth.authorize,
+                     "split_target": lambda text: (text.split(maxsplit=1)[0], text.split(maxsplit=1)[1])}
         exec(compile(ast.Module(body=[function], type_ignores=[]), "select-target", "exec"), namespace)
         async def parse():
             matcher = SimpleNamespace(finish=AsyncMock(side_effect=AssertionError("unexpected rejection")))
@@ -704,6 +730,7 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         services = ModuleType("services"); services.__path__ = []
         guard = ModuleType("services.vrc_adapter"); guard.call_vrc = AsyncMock()
         messages = ModuleType("services.message_utils")
+        messages.authorize_bounded = AsyncMock(return_value=(True, ""))
         messages.format_error = lambda x: x
         messages.send_long_message = AsyncMock()
         messages.ProtectedMatcher = lambda matcher, *a, **k: matcher
@@ -836,6 +863,21 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
                     action + "__" + ("respond_join_request" if decision == "accept" else "reject_join_request"),
                     "grp_test", {"group_id": "grp_test", "user_id": "usr_test", "decision": decision, "action": "gkick"}))
                 self.assertFalse(denied.accepted)
+            route_response[0] = [{"id": "grp_resolved", "name": "Public", "shortCode": "ABC", "discriminator": "1234"}]
+            before = len(checks)
+            ok, groups, error = await adapter.call_vrc(bot, event, "group_lookup", None,
+                "search_groups_strict", "ABC.1234", 100, 0, target_qq_group_id="987")
+            self.assertTrue(ok, error)
+            self.assertEqual(groups[0].id, "grp_resolved")
+            self.assertEqual(seen[-1].url.path, "/api/1/groups/strictsearch")
+            self.assertEqual(dict(seen[-1].url.params), {"query": "ABC.1234", "n": "100", "offset": "0"})
+            self.assertEqual([c[1] for c in checks[before:]], ["group_lookup", "group_lookup"])
+            self.assertTrue(all(c[2] == {"target_group_id": None, "expected_group_id": None, "target_qq_group_id": "987"} for c in checks[before:]))
+            route_response[0] = {"id": "grp_resolved", "name": "Public"}
+            ok, group, error = await adapter.call_vrc(bot, event, "bindgroup_manage", "grp_resolved", "get_group", "grp_resolved", target_qq_group_id="987")
+            self.assertTrue(ok, error)
+            self.assertEqual(checks[-1][2]["target_qq_group_id"], "987")
+            self.assertEqual(checks[-1][2]["target_group_id"], "grp_resolved")
             matrix = [
                 ("gban", "ban_user_from_group", ("grp_test", "usr_test"), "/bans", {"id": "member", "groupId": "grp_test", "userId": "usr_test"}),
                 ("gunban", "unban_user_from_group", ("grp_test", "usr_test"), "/bans/usr_test", {"id": "member", "groupId": "grp_test", "userId": "usr_test"}),

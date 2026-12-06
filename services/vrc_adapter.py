@@ -21,6 +21,7 @@ READS = {
     "get_group_join_requests": ({"grequests"}, [GroupMember], True),
     "get_group_audit_logs": ({"gaudit"}, [AuditLogEntry], True),
     "get_current_user": ({"vrcCheck"}, User, False),
+    "search_groups_strict": ({"group_lookup"}, [Group], False),
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
@@ -41,6 +42,7 @@ def _id(value, prefix):
 
 def _transport(name, p):
     group = "/groups/" + quote(p["group_id"], safe="") if "group_id" in p else ""
+    if name == "search_groups_strict": return "/groups/strictsearch", {"params": {"query": p["query"], "n": p.get("n", 100), "offset": p.get("offset", 0)}}
     if name == "get_current_user": return "/auth/user", {}
     if name == "get_user": return "/users/" + quote(p["user_id"], safe=""), {}
     if name == "get_instance": return "/instances/" + quote(p["instance_id"], safe=":~()"), {}
@@ -62,8 +64,9 @@ def _transport(name, p):
 
 
 PARAMS = {
+    "search_groups_strict": ("query", "n", "offset", "target_qq_group_id"),
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
-    "get_group": ("group_id",), "get_group_instances": ("group_id",),
+    "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
     "get_group_members": ("group_id", "n", "offset"), "get_group_roles": ("group_id",),
     "get_group_join_requests": ("group_id",), "get_group_audit_logs": ("group_id", "n"),
     "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
@@ -77,7 +80,9 @@ PARAMS = {
 
 def _validate(name, p):
     if set(p) - set(PARAMS[name]): return False
-    required = set(PARAMS[name]) - {"n", "offset"}
+    required = set(PARAMS[name]) - {"n", "offset", "target_qq_group_id"}
+    if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
+    if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
     if not required <= set(p): return False
     for key in ("group_id", "user_id"):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
@@ -96,6 +101,10 @@ def _parse(name, model, response):
     if model == "empty":
         return {}  # community endpoint explicitly specifies HTTP200 with no schema
     data = response.json()
+    if name == "search_groups_strict":
+        if not isinstance(data, list) or any(not isinstance(item, dict) or
+            not isinstance(item.get("shortCode"), str) or not isinstance(item.get("discriminator"), str)
+            or not _id(item.get("id"), "grp_") for item in data): raise ProtocolError()
     if model == "success":
         if not isinstance(data, dict) or not isinstance(data.get("success"), dict) or not isinstance(data["success"].get("message"), str): raise ProtocolError()
         return {"confirmed": True}
@@ -119,7 +128,8 @@ def build_core(client, authorization=authorize):
         for action in actions:
             core.register_operation(OperationSpec(action.lower() + "__" + name, action, "GET",
                 lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
-                lambda r, n=name, m=model: _parse(n, m, r), target_required=target))
+                lambda r, n=name, m=model: _parse(n, m, r), target_required=target,
+                qq_target_param="target_qq_group_id" if action in {"group_lookup", "bindgroup_manage"} else None))
     methods = {"invite_user_to_group": "POST", "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
                "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
                "create_group_announcement": "POST", "delete_group_announcement": "DELETE"}

@@ -9,8 +9,13 @@ from nonebot.params import CommandArg
 
 from utils import get_vrc_client, check_vrc_auth_restored
 from services.vrc_adapter import call_vrc
-from services.message_utils import ProtectedMatcher, format_error, send_long_message
-from services.authorization import authorize, resolve_target
+from services.message_utils import authorize_bounded, ProtectedMatcher, format_error, send_long_message
+from services.authorization import authorize
+
+
+async def canonical_target(bot, event, value):
+    from services.group_target import resolve_group_target
+    return await resolve_group_target(bot, event, value)
 
 
 # 创建命令处理器
@@ -26,12 +31,12 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
     """查询显式目标或默认群；授权范围由 OBLP 上下文节点决定。"""
     text = args.extract_plain_text().strip()
     try:
-        group_id = resolve_target(event, text or None)
-    except ValueError as error:
+        group_id = await canonical_target(bot, event, text or None)
+    except (ValueError, PermissionError) as error:
         await group_instances.finish(str(error))
     if not group_id:
-        await group_instances.finish("用法：#instances <grp_目标>；群聊可省略以使用默认目标")
-    allowed, error_msg = await authorize(bot, event, "instances", target_group_id=group_id)
+        await group_instances.finish("用法：#instances <grp_标识/短码/群链接>；群聊可省略以使用默认目标")
+    allowed, error_msg = await authorize_bounded(bot, event, "instances", target_group_id=group_id)
     if not allowed:
         await group_instances.finish(error_msg)
 

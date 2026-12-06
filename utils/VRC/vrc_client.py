@@ -93,6 +93,12 @@ class VRCClient:
                 return None
             raise
     
+    async def search_groups_strict(self, query: str, n: int = 100, offset: int = 0) -> List[Group]:
+        """Compatibility facade; OneBot callers use the fixed Core lookup operation."""
+        response = await self._request("GET", "/groups/strictsearch",
+                                       params={"query": query, "n": n, "offset": offset})
+        return [Group(**item) for item in response]
+
     async def get_group_instances(self, group_id: str) -> List[Instance]:
         r = await self._request("GET", f"/groups/{group_id}/instances",
                                 params={"offset": 0, "n": 50})

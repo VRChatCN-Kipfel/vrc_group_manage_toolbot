@@ -2,7 +2,7 @@
 
 ## 分步提交与边界
 
-本文件按两个普通签名提交逐步更新。第一步仅WS模块、WS测试、bot接线、startup测试及对应四份文档；目标解析仍是已审查工作树，不混入WS提交。基线Core提交db3ac430731a1ab0213fe3748b352fdd4f757437。真实网络/运行凭据访问为0，未启动真实Bot、Java、QQ或VRChat；未push/amend/rebase。
+本文件按两个普通签名提交逐步更新。第一步WS提交a5b795718b3b9db1db1d095c1b2be55284ca5b0b已验证Good signature，仅WS模块、WS测试、bot接线、startup测试及对应四份文档。第二步仅目标解析及其纯授权/登记/handler/测试和对应文档，不混入WS或未审查角色模块。基线Core提交db3ac430731a1ab0213fe3748b352fdd4f757437。真实网络/运行凭据访问为0，未启动真实Bot、Java、QQ或VRChat；未push/amend/rebase。
 
 社区规格为d035dcbf38058efd149e8cabe1942aba41808737，非官方；WS帧经验来自本地VRCX证据，不当作可靠、完整或实时服务保证。Pydantic弃用警告仍存在，非测试失败。
 
@@ -25,6 +25,20 @@ start幂等启动独立supervisor，不等待网络、不进业务队列、不�
 
 SafeEvent只allowlist type/generation和标识元数据，content最多解析一层；未知、格式错误、超预算或满邮箱丢弃计数，不能说无损投递。101和ping/pong不是HTTP Cookie续期、CurrentUser提交或业务授权。没有subscription/hello/游标重放假协议。
 
+## 目标解析与纯授权接口
+
+实现：[目标解析](<../services/group_target.py>)、[固定Core登记](<../services/vrc_adapter.py>)、[业务节点](<../services/authorization.py>)、[纯授权生命周期](<../services/message_utils.py>)；集中证据：[目标矩阵](<../tests/test_group_features.py>)及[适配矩阵](<../tests/test_authorization.py>)。
+
+parse_target只本地解析grp_、3–6位字母数字短码/四位discriminator和两种精确HTTPS链接；拒绝其他host、用户信息、端口、query/fragment/编码路径。不抓用户URL。split_target分开目标和业务参数；resolve_group_target从显式或默认映射得到canonical，短码只经固定Core search_groups_strict GET /groups/strictsearch。每行id/shortCode/discriminator复核，分页最多3×100；多候选、重复页、未命中或预算不足不猜第一项。GroupTargetResolver缓存128条/300秒仅事实；公开入口每次冷/热lookup授权，最终业务action/canonical另检查。
+
+authorize_bounded(bot,event,action,**context)是显式纯授权端口，沿真实OBLP函数、不构造matcher。和发送共享DeliveryLifecycle的128容量/10秒预算，登记整个授权等待；stop取消await，清理await后再次检查closed，不发布旧allow。lookup/selector/instances/绑定初次和GET后提交前均接入；closed/capacity/timeout/unavailable/permission_denied不返回缓存或继续保存。不冒称全部非目标authorize也已统一。
+
+bindgroup支持目标和显式QQ；固定真实来源QQ/目标QQ、GET确认群、提交前fresh授权及旧映射复查，不改业务存储引擎。grp_直接canonical也不因此获得业务权限。旧角色整表功能仍停用，角色和分页尚未交付；未审查group_roles不进入这两个提交。
+
+**lookup公开部署策略未应用：** OBLP注册default=True不支持，节点只default=False声明。运营者确认后可在真实LuckPerms执行 `/lp group default permission set vrc.group.lookup true`，这是部署示例而非本轮执行。只授予查找，不授予管理，仍先检查blocked；可用上下文收窄。无lookup节点的短码查找拒绝，本地不旁路。
+
+目标独立复审t49通过，哈希group_target=F8111DED69B63B31BEFD8D661835B0711F5B98358F43E694B89C1438C8D07C10，message_utils=4694AD81BC5BBACF8CB24F0217B1D9D2F1D47F8FE414240FB7C6DDE1E136EE27，test_group_features=3E33F2C0F1A0F45313834812C142C14088F298182150AC661AB65FB4ECD48795，test_authorization=01E6716B9F4275DBE3F244B743890B930B2400F51125B3383ADB7ED6439020A7。当前工作树哈希已核对，未代实现或扩权限。两个分支使用既定公共Core接口，共享源文件修改归属目标提交，WS四路径单独提交；后续接口修改先由队长协调。
+
 ## 离线证据
 
 | 证据 | 发现→修复 | 范围 |
@@ -41,4 +55,4 @@ $env:PYTHONDONTWRITEBYTECODE='1'
 git diff --check
 ```
 
-WS提交前完整集成61项测试通过3.385秒，退出0；git diff --check退出0（实际使用相同discover范围的-q减少输出）。WS审查SHA256=45CF13AF736ECD2EAF54E90FD0628045CBB1524FA0ADEDDD66F9D3E5BD790119；test_ws=DD1BF42C249ABDECDB91884366BA9D07DA99605ED12E6AC6AD2B83565CBC1DAF；bot=5FBFDA688C7D2F90982D9615A057B1ADA58EF62499A91E771121971908CACB71；startup=E884BF92A228C89F0BD38A460CF6A93567BBEBC650F810362FA747570CCB2427。
+目标提交前最终完整61项测试通过3.428秒，退出0，diff检查0；仅第二轮命令屏蔽已记录的DeprecationWarning以减少输出，不屏蔽错误或失败。WS提交前完整集成61项测试通过3.385秒，退出0；git diff --check退出0（实际使用相同discover范围的-q减少输出）。WS审查SHA256=45CF13AF736ECD2EAF54E90FD0628045CBB1524FA0ADEDDD66F9D3E5BD790119；test_ws=DD1BF42C249ABDECDB91884366BA9D07DA99605ED12E6AC6AD2B83565CBC1DAF；bot=5FBFDA688C7D2F90982D9615A057B1ADA58EF62499A91E771121971908CACB71；startup=E884BF92A228C89F0BD38A460CF6A93567BBEBC650F810362FA747570CCB2427。

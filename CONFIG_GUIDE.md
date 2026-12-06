@@ -133,6 +133,22 @@ WS通过Core的完整SessionSnapshot(generation,state,revision)等待变化，�
 
 已有停机接线先停止WS，嵌套finally仍确保Core/HTTP关闭。socket关闭异常/超时尝试安全本地abort；未释放资源保留pending，close抛socket_cleanup_failed，不静默报告成功，可在资源恢复后幂等重试。真实WS/HTTP/QQ和ping/pong实帧验收未执行，不因测试通过直接部署。接口和证据见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
 
+## 群目标解析与公开查找部署
+
+目标支持grp_标识、3–6位ASCII字母数字短码（可带四位discriminator）、精确HTTPS `vrc.group/<code.discriminator>` 和 `vrchat.com/home/group/<grp_id>`。拒绝用户信息、端口、query/fragment、编码路径及其他host；不访问输入URL。短码走固定Core GET /groups/strictsearch，校验id/shortCode/discriminator、分页及唯一性；最多3页、每页100，不能确认完整唯一时安全拒绝。缓存128条/300秒仅映射事实，冷/热每次均fresh lookup授权，业务canonical授权另检查。
+
+**公开查找配置尚未应用。** OBLP 0.2.3注册不支持default=True，代码仅default=False声明节点，不等于自动授予普通用户。运营者若确认允许公开短码查询，应在真实LuckPerms配置默认/公开组策略，例如以下部署命令（本轮未执行）：
+
+```text
+/lp group default permission set vrc.group.lookup true
+```
+
+这只授予查找，不授予绑定或管理；`vrc.access.blocked`仍先检查，可用上下文缩小公开范围。未授予lookup时短码拒绝，不能本地默认放行。grp_直接canonical仍需对应业务节点。
+
+lookup冷热缓存、selector、instances canonical检查及bindgroup初次/GET后保存前均使用authorize_bounded纯授权端口，共享有限128任务/10秒和stop所有权。closed/capacity/timeout/unavailable/permission_denied不返回缓存、不继续请求保存。绑定固定来源QQ和目标QQ，GET确认群后再次fresh授权并复查旧映射，不静默替换并发变化。未覆盖的其他非目标直接authorize不因此被宣称全项目统一生命周期。
+
+接口、哈希与独立提交见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)；真实lookup及线上授权部署未验收，角色分页另阶段。
+
 ## 测试与上线界限
 
 见 [测试说明](TESTING.md)。离线测试替代授权后端和网络，不能证明真实服务可用。升级到当前代码后，必须先在隔离部署完成权限授予与确认，禁止直接将旧数字策略当作自动迁移成功。回滚应恢复同一版本配套代码和私有数据备份；当前没有自动回滚官方写入的功能。

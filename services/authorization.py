@@ -28,6 +28,7 @@ ACTIONS = {
     "vrclLogin": Action("vrc.auth.login", "管理登录会话", "private"),
     "2fa": Action("vrc.auth.verify", "验证登录会话", "private"),
     "vrcCheck": Action("vrc.auth.inspect", "检查登录会话", "private"),
+    "group_lookup": Action("vrc.group.lookup", "解析公开群短码"),
     "instances": Action("vrc.instances.read", "查询群实例", "both", bound_group=True),
     "whereis": Action("vrc.users.locate", "查询用户位置", "both"),
     "whois": Action("vrc.users.locate", "查询绑定用户位置"),
@@ -56,6 +57,9 @@ ACTIONS = {
 }
 RESTRICTION_NODE = "vrc.access.blocked"
 
+# OBLP 0.2.3 rejects default=True. Public lookup access must be granted by
+# the real LuckPerms default/public group policy; registration does not apply it.
+# Deployment command (not run here): /lp group default permission set vrc.group.lookup true
 for _action in ACTIONS.values():
     register_node(_action.node, _action.description, default=False)
 register_node(RESTRICTION_NODE, "正向访问限制标记；true 时拒绝全部业务动作", default=False)
@@ -142,7 +146,7 @@ async def authorize(bot, event, action_name: str, *, target_group_id: Optional[s
         if group:
             config = _group_config(event.group_id)
             key = action.enabled_key or action_name
-            if action_name not in {"bot", "bindgroup_read", "bindgroup_manage"} and not config.is_command_enabled(key):
+            if action_name not in {"bot", "bindgroup_read", "bindgroup_manage", "group_lookup"} and not config.is_command_enabled(key):
                 return False, f"❌ 命令 #{key} 在此群已被禁用"
             if action.category == "admin" and not config.admin_ops_enabled:
                 return False, "❌ 此群已关闭管理功能"

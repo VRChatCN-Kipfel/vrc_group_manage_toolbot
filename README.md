@@ -87,7 +87,7 @@ python run.py
 
 2FA 本地交互期限默认30秒，重试不延长；多种方式必须明确选择。`totp`/`emailOtp` 本地要求6位ASCII数字；恢复码保持原字符，非空、无空白且最多128字符。错误码、限速及网络故障有不同安全提示；验证已成功而最终用户查询遇到网络或限速故障时，可在原期限内重试用户查询，不重复提交代码。登录和2FA提交前再次检查 OBLP 授权，撤权或请求/会话换代时拒绝提交。
 
-首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列及OneBot接线已单独完成离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；WS监听已另行完成离线审查，见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)；短码/角色/分页按各自阶段交付。
+首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列及OneBot接线已单独完成离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；WS监听已另行完成离线审查，见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)；群目标短码及链接解析也已独立交付，见同一说明；角色/分页仍属后续阶段。
 
 ### 查询命令
 
@@ -97,7 +97,7 @@ python run.py
 | `#instances` | 群聊中直接发送 | 查**选定目标**的 VRChat 群组活跃实例 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
-> `#instances [grp_目标]` 可查询显式目标；省略时使用来源群默认目标，私聊必须指定。
+> `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
 
 ### 用户绑定
 
@@ -118,7 +118,7 @@ python run.py
 | `#bindgroup unbind` | 群聊中发送 | 对应节点授权 | 解除当前群的绑定 |
 | `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 对应节点授权 | 为指定 QQ 群绑定 VRChat 群组 |
 
-> 群管理命令支持首个参数指定 `grp_目标`，群聊和私聊均由 OBLP 根据来源与目标上下文授权。群绑定只是默认选择，不是隔离边界。
+> 群管理选择器和`#bindgroup <目标> [QQ群]`支持上述目标格式；歧义、未命中或分页预算耗尽不猜第一个群。短码映射缓存默认128条/300秒，每次命中仍fresh lookup授权；canonical业务权限独立检查。群绑定只是默认选择，来源QQ与目标QQ分开，不是隔离边界。
 
 ### 群管理（需对应节点授权 + Bot 有远端操作权限）
 

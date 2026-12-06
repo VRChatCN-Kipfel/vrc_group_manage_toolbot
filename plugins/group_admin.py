@@ -6,8 +6,9 @@ from typing import Optional
 
 from utils import get_vrc_client, ensure_vrc_auth
 from services.vrc_adapter import call_vrc, prepare_confirmation
-from services.authorization import authorize, resolve_target
-from services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
+from services.authorization import authorize
+from services.group_target import resolve_group_target, split_target
+from services.message_utils import authorize_bounded, ProtectedMatcher, format_success, format_error, send_long_message
 
 
 async def require_auth(matcher, client=None):
@@ -20,17 +21,18 @@ async def call_authorized(bot, event, action, group_id, api_call, *args, **kwarg
 
 
 async def select_target(bot, event, matcher, action, text):
-    """首个 grp_ 参数选择目标；省略时使用来源群默认值，不作为授权边界。"""
-    head = text.split(maxsplit=1)
-    explicit = head[0] if head and head[0].startswith("grp_") else None
-    remaining = (head[1] if len(head) > 1 else "") if explicit else text
+    """解析后固定 canonical；默认映射不是跨群授权名单。
+
+    首参数支持 grp_、完整短码或群链接；省略使用来源群默认目标。
+    """
     try:
-        target = resolve_target(event, explicit)
-    except ValueError as error:
+        explicit, remaining = split_target(text)
+        target = await resolve_group_target(bot, event, explicit)
+    except (ValueError, PermissionError) as error:
         await matcher.finish(str(error))
     if not target:
         await matcher.finish("请在参数开头指定 grp_ 目标，或设置当前群默认目标")
-    allowed, message = await authorize(bot, event, action, target_group_id=target)
+    allowed, message = await authorize_bounded(bot, event, action, target_group_id=target)
     if not allowed:
         await matcher.finish(message)
     return target, remaining
@@ -272,20 +274,6 @@ async def handle_gunban(bot: Bot, event: MessageEvent, args: Message = CommandAr
         await gunban_cmd.finish(format_success(f"已解封 {user_id}"))
     else:
         await gunban_cmd.finish(format_error(error or "操作失败"))
-
-
-# ── grole ──
-
-grole_cmd = on_command("grole", priority=5, block=True)
-
-
-@grole_cmd.handle()
-async def handle_grole(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    grole_cmd = ProtectedMatcher(globals()["grole_cmd"], bot, event, "grole")
-    allowed, error_msg = await authorize(bot, event, "grole")
-    if not allowed:
-        await grole_cmd.finish(error_msg)
-    await grole_cmd.finish("旧整表角色设置接口未获协议支持，已停用；角色增删功能待后续阶段提供")
 
 
 # ── grequests ──
