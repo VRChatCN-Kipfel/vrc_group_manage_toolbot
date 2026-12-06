@@ -77,20 +77,21 @@ class AuthorizationTests(unittest.TestCase):
                 self.assertFalse(self.check()[0])
 
     def test_identity_scope_and_unknown_actions(self):
-        for action, event in [("unknown", GroupEvent()), ("gkick", PrivateEvent()), ("vrclLogin", GroupEvent()), ("vrclLogin", PrivateEvent())]:
-            with self.subTest(action=action, event=event):
-                self.assertFalse(self.check(action, event)[0])
+        for action, event in [("unknown", GroupEvent()), ("vrclLogin", GroupEvent())]:
+            self.assertFalse(self.check(action, event)[0])
         self.query.assert_not_awaited()
-        self.bot.config.superusers = {"onebot:42"}
-        self.assertFalse(self.check("vrclLogin", GroupEvent())[0])
         self.assertTrue(self.check("vrclLogin", PrivateEvent())[0])
+        self.query.side_effect = [self.result(False), self.result(True)]
+        self.assertTrue(self.check("gkick", PrivateEvent(), target_group_id="grp_other")[0])
 
     def test_missing_and_changed_binding_reject(self):
         self.config.default_vrc_group = None
         self.assertFalse(self.check()[0])
-        self.config.default_vrc_group = "grp_new"
-        self.assertFalse(self.check(expected_group_id="grp_old")[0])
         self.query.assert_not_awaited()
+        self.config.default_vrc_group = "grp_source_default"
+        self.assertTrue(self.check(target_group_id="grp_other")[0])
+        self.query.side_effect = [self.result(False), self.result(True)]
+        self.assertFalse(self.check(target_group_id="grp_other", expected_group_id="grp_different")[0])
 
     def test_command_and_category_switches(self):
         self.config.is_command_enabled = lambda key: False
@@ -139,16 +140,25 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(self.query.await_count, 4)
         async def changed_during_check(*args):
             self.config.default_vrc_group = "grp_changed"
-            return self.result(True)
+            return self.result(args[2] != "vrc.access.blocked")
         self.query.side_effect = changed_during_check
-        self.assertFalse(self.check(expected_group_id="grp_test")[0])
+        self.assertTrue(self.check(target_group_id="grp_test")[0])
 
     def test_context_provider_uses_trusted_business_state(self):
-        contexts = asyncio.run(self.providers[0](self.bot, GroupEvent(), None))
-        self.assertEqual(contexts, {"vrc_account_bound": "true", "vrc_group_id": "grp_test"})
-        self.auth._binding = lambda user_id: None
-        contexts = asyncio.run(self.providers[0](self.bot, PrivateEvent(), None))
-        self.assertEqual(contexts, {"vrc_account_bound": "false"})
+        async def scenario():
+            event = GroupEvent()
+            seen = []
+            async def checked(bot, checked_event, node):
+                seen.append(await self.providers[0](bot, checked_event, None))
+                return self.result(node != "vrc.access.blocked")
+            self.query.side_effect = checked
+            self.assertTrue((await self.auth.authorize(self.bot, event, "gkick", target_group_id="grp_other"))[0])
+            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other"}] * 2)
+            self.assertIsNone(self.auth._target_context.get())
+            self.auth._binding = lambda user_id: None
+            self.assertEqual(await self.providers[0](self.bot, PrivateEvent(), None), {"vrc_account_bound": "false"})
+        asyncio.run(scenario())
+
 
 class CookieSessionTests(unittest.TestCase):
     def test_candidate_failure_and_success_preserve_transition_boundary(self):

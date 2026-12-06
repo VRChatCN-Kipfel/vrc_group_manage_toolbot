@@ -1,5 +1,6 @@
 """LuckPerms 业务授权边界，不计算角色、继承或权限节点优先级。"""
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
 
@@ -16,18 +17,17 @@ from nonebot_plugin_onebot_luckperms import (
 class Action:
     node: str
     description: str
-    scope: str = "group"
+    scope: str = "both"
     bound_group: bool = False
     category: Optional[str] = None
-    superuser: bool = False
     enabled_key: Optional[str] = None
 
 
 # 注册表是业务接口，不是授权来源；默认授权由运行时官方节点配置。
 ACTIONS = {
-    "vrclLogin": Action("vrc.auth.login", "管理登录会话", "private", superuser=True),
-    "2fa": Action("vrc.auth.verify", "验证登录会话", "private", superuser=True),
-    "vrcCheck": Action("vrc.auth.inspect", "检查登录会话", "private", superuser=True),
+    "vrclLogin": Action("vrc.auth.login", "管理登录会话", "private"),
+    "2fa": Action("vrc.auth.verify", "验证登录会话", "private"),
+    "vrcCheck": Action("vrc.auth.inspect", "检查登录会话", "private"),
     "instances": Action("vrc.instances.read", "查询群实例", "both", bound_group=True),
     "whereis": Action("vrc.users.locate", "查询用户位置", "both"),
     "whois": Action("vrc.users.locate", "查询绑定用户位置"),
@@ -35,7 +35,7 @@ ACTIONS = {
     "bind": Action("vrc.binding.create", "创建账号绑定", category="binding"),
     "confirm": Action("vrc.binding.confirm", "确认账号绑定", category="binding"),
     "unbind": Action("vrc.binding.remove", "移除账号绑定", category="binding"),
-    "bind_force": Action("vrc.binding.force", "强制绑定账号", category="binding", superuser=True, enabled_key="bind"),
+    "bind_force": Action("vrc.binding.force", "强制绑定账号", category="binding", enabled_key="bind"),
     "gmembers": Action("vrc.group.members.read", "查询群成员", bound_group=True, category="admin"),
     "ginvite": Action("vrc.group.invite", "邀请群成员", bound_group=True, category="admin"),
     "gkick": Action("vrc.group.kick", "踢出群成员", bound_group=True, category="admin"),
@@ -49,21 +49,16 @@ ACTIONS = {
     "gdelannounce": Action("vrc.group.announcements.delete", "删除群公告", bound_group=True, category="admin"),
     "gaudit": Action("vrc.group.audit.read", "查询群审计", bound_group=True, category="admin"),
     "bindgroup_read": Action("vrc.group.binding.read", "查询群绑定", "both"),
-    "bindgroup_manage": Action("vrc.group.binding.manage", "修改群绑定", "both", superuser=True),
-    "welcome": Action("vrc.welcome.read", "查看欢迎消息"),
-    "welcome_set": Action("vrc.welcome.manage", "管理欢迎消息"),
-    "bot": Action("vrc.config.manage", "管理业务配置", superuser=True),
+    "bindgroup_manage": Action("vrc.group.binding.manage", "修改群绑定", "both"),
+    "welcome": Action("vrc.welcome.read", "查看欢迎消息", "group"),
+    "welcome_set": Action("vrc.welcome.manage", "管理欢迎消息", "group"),
+    "bot": Action("vrc.config.manage", "管理业务配置", "group"),
 }
 RESTRICTION_NODE = "vrc.access.blocked"
 
 for _action in ACTIONS.values():
     register_node(_action.node, _action.description, default=False)
 register_node(RESTRICTION_NODE, "正向访问限制标记；true 时拒绝全部业务动作", default=False)
-
-
-def is_config_superuser(bot, event) -> bool:
-    user_id = str(event.user_id)
-    return user_id in bot.config.superusers or "onebot:" + user_id in bot.config.superusers
 
 
 def _group_config(group_id):
@@ -76,26 +71,47 @@ def _binding(user_id):
     return user_binding_store.get_by_qq(str(user_id))
 
 
+# 仅在本次检查期间绑定已解析目标；子任务继承上下文，检查结束即恢复。
+_target_context = ContextVar("vrc_authorization_target", default=None)
+
+
+def resolve_target(event, explicit: Optional[str] = None) -> Optional[str]:
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.startswith("grp_") or any(c.isspace() for c in explicit):
+            raise ValueError("目标必须为单个 grp_ 标识符")
+        return explicit
+    if isinstance(event, GroupMessageEvent):
+        return _group_config(event.group_id).default_vrc_group
+    return None
+
+
 class VRCContextProvider:
-    """只从业务存储读取事实；不接受聊天正文提供的身份或目标。"""
+    """来源群由 OBLP 提供；此处只提供本次目标及业务身份事实。"""
 
     context_keys = {"vrc_account_bound", "vrc_group_id"}
 
     async def __call__(self, bot, event, current_ctx):
         binding = _binding(event.user_id)
         result = {"vrc_account_bound": "true" if binding and binding.confirmed else "false"}
-        if isinstance(event, GroupMessageEvent):
-            config = _group_config(event.group_id)
-            if config.default_vrc_group:
-                result["vrc_group_id"] = config.default_vrc_group
+        selected = _target_context.get()
+        if selected is not None:
+            checked_bot, checked_event, target = selected
+            if checked_bot is not bot or checked_event is not event:
+                raise ValueError("target context belongs to another request")
+            if target is not None:
+                result["vrc_group_id"] = target
         return result
 
 
 register_context_provider(VRCContextProvider())
 
 
-async def authorize(bot, event, action_name: str, *, expected_group_id: Optional[str] = None) -> tuple[bool, str]:
-    """每次查询当前授权；副作用前可携带预确认目标，变化就拒绝。"""
+async def authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
+                    expected_group_id: Optional[str] = None) -> tuple[bool, str]:
+    """目标先解析，再交给 OBLP；不按本地名单或默认绑定裁决跨群授权。
+
+    expected_group_id 保留旧调用参数兼容，含义是固定执行目标，不是当前绑定限制。
+    """
     action = ACTIONS.get(action_name)
     if action is None:
         return False, "❌ 未注册的业务动作"
@@ -107,33 +123,28 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
         return False, "❌ 此操作仅群聊可用"
     if action.scope == "private" and not private:
         return False, "❌ 登录会话操作仅私聊可用，请勿在群聊发送凭据"
-    # 私聊跨群查询继续保留既有全局管理员硬约束，不作为 OR 允许路径。
-    if (action.superuser or (private and action_name in {"instances", "whereis", "bindgroup_read"})) and not is_config_superuser(bot, event):
-        return False, "❌ 此操作需要配置超级管理员身份及业务节点授权"
-
+    token = None
     try:
+        if target_group_id is not None and expected_group_id is not None and target_group_id != expected_group_id:
+            return False, "❌ 检查目标与执行目标不一致"
+        explicit = target_group_id if target_group_id is not None else expected_group_id
+        target = resolve_target(event, explicit) if action.bound_group or explicit is not None else None
+        if action.bound_group and target is None:
+            return False, "❌ 请指定 VRChat 群组，或配置默认目标"
+        token = _target_context.set((bot, event, target))
         binding = _binding(event.user_id)
         binding_snapshot = (getattr(binding, "vrc_user_id", None), bool(binding and binding.confirmed))
         if group:
             config = _group_config(event.group_id)
-            # 配置/绑定管理动作不能受未知命令默认 False 锁死；其它动作使用既有开关。
             key = action.enabled_key or action_name
             if action_name not in {"bot", "bindgroup_read", "bindgroup_manage"} and not config.is_command_enabled(key):
                 return False, f"❌ 命令 #{key} 在此群已被禁用"
             if action.category == "admin" and not config.admin_ops_enabled:
-                return False, "❌ 此群已关闭管理操作"
+                return False, "❌ 此群已关闭管理功能"
             if action.category == "binding" and not config.allow_user_bind:
-                return False, "❌ 此群已关闭用户绑定"
-            target = config.default_vrc_group
-            snapshot = (target, config.is_command_enabled(key), config.admin_ops_enabled, config.allow_user_bind)
-            if action.bound_group and not target:
-                return False, "❌ 当前群尚未绑定 VRChat 群组"
-            if expected_group_id is not None and target != expected_group_id:
-                return False, "❌ 群绑定已变化，请重新发起操作"
-        elif expected_group_id is not None:
-            return False, "❌ 私聊操作不能复用群确认目标"
-
-        # 限制标记是正向独立检查，不依赖否定节点压过所有 allow 的假设。
+                return False, "❌ 此群已关闭绑定功能"
+            # 开关用于停用来源群功能，不根据角色或目标映射授予权限。
+            snapshot = (config.is_command_enabled(key), config.admin_ops_enabled, config.allow_user_bind)
         blocked = await check_permission_result(bot, event, RESTRICTION_NODE)
         if blocked.fault is not None:
             return False, "❌ 权限服务暂不可用，操作未执行"
@@ -149,10 +160,11 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
             return False, "❌ 检查期间账号绑定已变化，请重新操作"
         if group:
             current = _group_config(event.group_id)
-            now = (current.default_vrc_group, current.is_command_enabled(key), current.admin_ops_enabled, current.allow_user_bind)
-            if now != snapshot:
-                return False, "❌ 检查期间业务配置已变化，请重新操作"
+            if (current.is_command_enabled(key), current.admin_ops_enabled, current.allow_user_bind) != snapshot:
+                return False, "❌ 检查期间功能开关已变化，请重新操作"
         return True, ""
     except Exception:
-        # 存储/上下文异常不回退到等级、默认策略或超级用户直接放行。
         return False, "❌ 授权检查未可靠完成，操作未执行"
+    finally:
+        if token is not None:
+            _target_context.reset(token)
