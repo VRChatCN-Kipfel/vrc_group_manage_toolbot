@@ -49,8 +49,8 @@ def _transport(name, p):
     if name == "get_group": return group, {}
     if name == "get_group_instances": return group + "/instances", {}
     if name == "get_group_roles": return group + "/roles", {}
-    if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
-    if name == "get_group_join_requests": return group + "/requests", {"params": {"n": 60, "offset": 0}}
+    if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
+    if name == "get_group_join_requests": return group + "/requests", {"params": {"n": p.get("n", 60), "offset": p.get("offset", 0), **({"blocked": p["blocked"]} if "blocked" in p else {})}}
     if name == "get_group_audit_logs": return group + "/auditLogs", {"params": {"n": p.get("n", 50), "offset": 0}}
     if name == "invite_user_to_group": return group + "/invites", {"json": {"userId": p["user_id"]}}
     if name in {"kick_user_from_group", "unban_user_from_group"}:
@@ -67,8 +67,8 @@ PARAMS = {
     "search_groups_strict": ("query", "n", "offset", "target_qq_group_id"),
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
     "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
-    "get_group_members": ("group_id", "n", "offset"), "get_group_roles": ("group_id",),
-    "get_group_join_requests": ("group_id",), "get_group_audit_logs": ("group_id", "n"),
+    "get_group_members": ("group_id", "n", "offset", "sort", "roleId"), "get_group_roles": ("group_id",),
+    "get_group_join_requests": ("group_id", "n", "offset", "blocked"), "get_group_audit_logs": ("group_id", "n"),
     "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
     "ban_user_from_group": ("group_id", "user_id"), "unban_user_from_group": ("group_id", "user_id"),
     "respond_join_request": ("group_id", "user_id", "decision"),
@@ -80,7 +80,7 @@ PARAMS = {
 
 def _validate(name, p):
     if set(p) - set(PARAMS[name]): return False
-    required = set(PARAMS[name]) - {"n", "offset", "target_qq_group_id"}
+    required = set(PARAMS[name]) - {"n", "offset", "target_qq_group_id", "sort", "roleId", "blocked"}
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
     if not required <= set(p): return False
@@ -88,7 +88,10 @@ def _validate(name, p):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
     if "instance_id" in p and (not isinstance(p["instance_id"], str) or not re.fullmatch(r"wrld_[A-Za-z0-9-]+:[A-Za-z0-9~_()=-]{1,512}", p["instance_id"])): return False
     if "n" in p and (type(p["n"]) is not int or not 1 <= p["n"] <= 100): return False
-    if "offset" in p and (type(p["offset"]) is not int or p["offset"] < 0): return False
+    if "offset" in p and (type(p["offset"]) is not int or p["offset"] < 0 or p["offset"] > 999900): return False
+    if "sort" in p and p["sort"] not in {"joinedAt:asc", "joinedAt:desc"}: return False
+    if "roleId" in p and not _id(p["roleId"], "grol_"): return False
+    if "blocked" in p and type(p["blocked"]) is not bool: return False
     for key in ("title", "text", "announcement_id"):
         if key in p and (not isinstance(p[key], str) or not p[key] or len(p[key]) > 8000): return False
     if name in {"respond_join_request", "reject_join_request"}:
@@ -129,7 +132,13 @@ def build_core(client, authorization=authorize):
         else:
             name = spec.key.split("__", 1)[1]
             path, kwargs = _transport(name, params)
-        return await client.send_once(lease, spec.method, path, **kwargs)
+        response = await client.send_once(lease, spec.method, path, **kwargs)
+        if spec.key not in role_specs and name in {"get_group_members", "get_group_join_requests"} and response.status_code == 200:
+            # Use the trusted submitted parameters, not response.request headers/query.
+            data = response.json()
+            if not isinstance(data, list) or len(data) > kwargs["params"]["n"]:
+                raise ProtocolError("page_response_exceeds_requested_limit")
+        return response
     core = VRCCore(client.auth, send_once, authorization)
     for name, (actions, model, target) in READS.items():
         for action in actions:

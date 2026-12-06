@@ -94,7 +94,7 @@ python run.py
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
-| `#instances` | 群聊中直接发送 | 查**选定目标**的 VRChat 群组活跃实例 |
+| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
 > `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
@@ -124,13 +124,13 @@ python run.py
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
-| `#gmembers [页]` | `#gmembers` 或 `#gmembers 2` | 分页查看**选定目标**的群组成员（20人/页） |
+| `#gmembers [目标] [页] [roleId=...] [sort=joinedAt:asc/desc] [contains=...]` | 默认20条远端当前页 | 排除API调用者；contains仅本页，满页仅可能下一页，不报全群总数 |
 | `#ginvite <用户ID>` | `#ginvite usr_xxx` | 邀请用户加入**选定目标**的群组 |
 | `#gkick <用户ID>` | `#gkick usr_xxx` | 从**选定目标**的群组踢出成员（二次确认） |
 | `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
 | `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
 | `#grole [目标] list/show/add/remove` | `#grole grp_x add usr_x grol_x` | 精确角色ID或名称；add/remove预览后yes，单角色操作，不提供set/CAS |
-| `#grequests` | 直接发送 | 查看**选定目标**的群组入群申请 |
+| `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
 | `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 替换选定群的当前公告，不是新增帖子；二次确认 |

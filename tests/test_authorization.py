@@ -723,6 +723,9 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         params = ModuleType("nonebot.params")
         params.CommandArg = lambda: None
         utils = ModuleType("utils")
+        utils.__path__ = []
+        vrc_package = ModuleType("utils.VRC")
+        vrc_package.__path__ = []
         async def verify(code, user_id, request_id, method, before_commit):
             return await auth.verify(user_id, request_id, method, code, before_commit)
         utils.get_vrc_client = lambda: SimpleNamespace(pending=auth.pending, verify_2fa=verify)
@@ -738,7 +741,8 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked"), (True, ""), (False, "revoked")])
         authorization.resolve_target = lambda *a: None
         with patch.dict(sys.modules, {"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
-                        "nonebot.params": params, "utils": utils, "services": services,
+                        "nonebot.params": params, "utils": utils, "utils.VRC": vrc_package,
+                        "utils.VRC.vrc_models": sys.modules["offline_vrc.vrc_models"], "services": services,
                         "services.vrc_adapter": guard, "services.message_utils": messages,
                         "services.authorization": authorization}):
             spec = importlib.util.spec_from_file_location("offline_group_manager", ROOT / "plugins/group_manager.py")

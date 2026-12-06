@@ -4,6 +4,43 @@ VRChat API 数据模型
 
 from typing import Optional, List, Any
 from datetime import datetime
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class PageView:
+    items: tuple
+    page: int
+    fetched: int
+    shown: int
+    maybe_next: bool
+    scope: str
+    reason: str
+
+
+def page_view(items, page, size, *, local=False, contains="", scope="远端当前页"):
+    if type(page) is not int or not 1 <= page <= 10000 or type(size) is not int or not 1 <= size <= 100:
+        raise ValueError("分页参数超出范围")
+    if not isinstance(contains, str) or len(contains) > 100:
+        raise ValueError("筛选值超出范围")
+    fetched = len(items)
+    if not local and fetched > size:
+        return PageView((), page, fetched, 0, False, scope, "protocol_error_partial")
+    seen, unique = set(), []
+    for item in items:
+        identity = getattr(item, "id", None) or getattr(item, "userId", None)
+        if not identity:
+            raise ValueError("分页响应缺少稳定ID")
+        if identity not in seen:
+            seen.add(identity)
+            unique.append(item)
+    current = unique[(page-1)*size:page*size] if local else unique
+    shown = [item for item in current if not contains or contains.casefold() in (
+        str(getattr(item, "userId", "")) + " " + str(getattr(item, "worldName", "")) + " " + str(getattr(item, "worldId", ""))).casefold()]
+    next_page = page*size < len(unique) if local else fetched == size
+    reason = "duplicate_ids_partial" if len(unique) != fetched else ("snapshot_response" if local else "possible_next_page" if next_page else "current_traversal_end")
+    return PageView(tuple(shown), page, fetched, len(shown), next_page,
+                    "单次响应本地分页" if local else scope , reason)
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 

@@ -100,8 +100,7 @@ class VRCClient:
         return [Group(**item) for item in response]
 
     async def get_group_instances(self, group_id: str) -> List[Instance]:
-        r = await self._request("GET", f"/groups/{group_id}/instances",
-                                params={"offset": 0, "n": 50})
+        r = await self._request("GET", f"/groups/{group_id}/instances")
         return [Instance(**data) for data in r]
     
     async def get_world(self, world_id: str) -> Optional[World]:
@@ -133,10 +132,10 @@ class VRCClient:
     async def refresh_auth(self) -> bool:
         return await self.get_current_user() is not None
 
-    async def get_group_members(self, group_id: str, n: int = 100, offset: int = 0) -> List[GroupMember]:
+    async def get_group_members(self, group_id: str, n: int = 60, offset: int = 0, *, sort=None, roleId=None) -> List[GroupMember]:
         response = await self._request(
             "GET", f"/groups/{group_id}/members",
-            params={"n": n, "offset": offset},
+            params={"n": n, "offset": offset, **({"sort": sort} if sort else {}), **({"roleId": roleId} if roleId else {})},
         )
         return [GroupMember(**item) for item in response]
 
@@ -202,11 +201,11 @@ class VRCClient:
             "DELETE", f"/groups/{group_id}/announcement/{announcement_id}",
         )
 
-    async def get_group_join_requests(self, group_id: str) -> List[JoinRequest]:
+    async def get_group_join_requests(self, group_id: str, n: int = 60, offset: int = 0, *, blocked=None) -> List[GroupMember]:
         response = await self._request(
-            "GET", f"/groups/{group_id}/requests",
+            "GET", f"/groups/{group_id}/requests", params={"n": n, "offset": offset, **({"blocked": blocked} if blocked is not None else {})},
         )
-        return [JoinRequest(**item) for item in response]
+        return [GroupMember(**item) for item in response]
 
     async def respond_join_request(self, group_id: str, user_id: str, action: str) -> dict:
         return await self._request(
@@ -216,10 +215,10 @@ class VRCClient:
 
     async def get_group_audit_logs(self, group_id: str, n: int = 50) -> List[AuditLogEntry]:
         response = await self._request(
-            "GET", f"/groups/{group_id}/auditlog",
+            "GET", f"/groups/{group_id}/auditLogs",
             params={"n": n},
         )
-        return [AuditLogEntry(**item) for item in response]
+        return [AuditLogEntry(**item) for item in response["results"]]
 
     async def get_friends(self) -> list:
         response = await self._request(

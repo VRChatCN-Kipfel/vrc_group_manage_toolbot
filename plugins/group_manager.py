@@ -30,8 +30,16 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
     group_instances = ProtectedMatcher(globals()["group_instances"], bot, event, "instances")
     """查询显式目标或默认群；授权范围由 OBLP 上下文节点决定。"""
     text = args.extract_plain_text().strip()
+    from services.group_target import split_target
     try:
-        group_id = await canonical_target(bot, event, text or None)
+        target_text, remaining = split_target(text)
+        page, contains = 1, ""
+        for token in remaining.split():
+            if token.isascii() and token.isdecimal(): page = int(token)
+            elif token.startswith("contains="): contains = token[9:]
+            else: raise ValueError("用法：#instances <目标> [页码] [contains=本地当前页筛选]")
+        if not 1 <= page <= 10000 or len(contains) > 100: raise ValueError("分页参数超出范围")
+        group_id = await canonical_target(bot, event, target_text)
     except (ValueError, PermissionError) as error:
         await group_instances.finish(str(error))
     if not group_id:
@@ -62,13 +70,17 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
             if not success2:
                 msg = format_error(err2 or "获取实例列表失败")
             elif not instances:
-                msg = f"群组: {group.name}\n当前没有活跃实例"
+                msg = f"群组: {group.name}\n单次响应本地分页，第{page}页；抓取0条，显示0条。\n本次响应未观察到实例，不保证全量或并发一致快照。"
             else:
                 msg = f"群组: {group.name}\n"
                 msg += f"成员数: {group.memberCount or 'N/A'}\n"
                 msg += f"在线成员: {group.onlineMemberCount or 'N/A'}\n\n"
-                msg += f"活跃实例 ({len(instances)}个):\n\n"
-                for i, inst in enumerate(instances[:10], 1):
+                from utils.VRC.vrc_models import page_view
+                view = page_view(instances, page, 10, local=True, contains=contains)
+                msg += f"实例：单次响应本地分页，第{page}页；响应抓取{view.fetched}条，本页显示{view.shown}条。\n"
+                msg += "contains仅当前本地页筛选，不是全量远端筛选。\n" if contains else ""
+                msg += "响应可能并发变化，不保证全量或一致快照。\n"
+                for i, inst in enumerate(view.items, (page-1)*10+1):
                     name = inst.worldName or inst.worldId or "未知"
                     msg += f"{i}. {name}\n"
                     msg += f"   群组内: {inst.userCount} 人\n"
@@ -77,11 +89,14 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
                         if inst_ok and detail:
                             cap = f"/{detail.capacity}" if detail.capacity else ""
                             msg += f"   在线: {detail.userCount}{cap} 人\n"
-                if len(instances) > 10:
-                    msg += f"... 还有 {len(instances) - 10} 个实例"
+                if view.maybe_next:
+                    msg += f"下一本地页：#instances {group_id} {page+1}" + (" contains=" + contains if contains else "")
+                else:
+                    msg += "本次响应已到末页，不代表跨请求稳定快照。"
+                if view.reason == "duplicate_ids_partial": msg += "\n重复ID已去重，完整性partial。"
     except Exception as e:
-        logger.error(f"查询群组实例失败: {e}")
-        msg = f"查询失败: {str(e)}"
+        logger.error("查询群组实例未完成")
+        msg = "查询未完成，响应或分页数据不符合契约"
 
     await send_long_message(group_instances, msg)
 

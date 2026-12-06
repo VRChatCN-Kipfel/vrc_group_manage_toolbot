@@ -311,3 +311,171 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(targets.TargetError) as caught:
             await resolver.resolve("ABC.1234", wrong_discriminator)
         self.assertEqual(caught.exception.code, "protocol_error")
+
+
+class GroupPageTests(unittest.TestCase):
+    def test_page_scope_dedup_filter_and_canonical_next(self):
+        import ast
+        from types import SimpleNamespace
+        source = ast.parse((ROOT / "utils/VRC/vrc_models.py").read_text(encoding="utf-8"))
+        nodes = [n for n in source.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in {"PageView", "page_view"}]
+        env = {"dataclass": __import__("dataclasses").dataclass}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "page-model", "exec"), env)
+        rows = [SimpleNamespace(id=str(i), userId="usr_"+str(i)) for i in range(20)]
+        view = env["page_view"](rows, 2, 20, contains="usr_19")
+        self.assertEqual((view.fetched, view.shown, view.maybe_next), (20, 1, True))
+        for count in (0, 19, 20, 21):
+            items = [SimpleNamespace(id=str(i), userId="usr_"+str(i)) for i in range(count)]
+            page = env["page_view"](items, 1, 20, contains="no-match")
+            self.assertEqual(page.shown, 0)
+            self.assertEqual(page.reason == "protocol_error_partial", count == 21)
+            self.assertEqual(page.maybe_next, count == 20)
+            self.assertNotIn("排除", page.scope)
+        duplicate = env["page_view"](rows+[rows[0]], 1, 100)
+        self.assertEqual(duplicate.reason, "duplicate_ids_partial")
+        local = env["page_view"](rows, 2, 10, local=True)
+        self.assertEqual(len(local.items), 10); self.assertFalse(local.maybe_next)
+        self.assertIn("单次响应", local.scope)
+        for page in (0, -1, 10001):
+            with self.assertRaises(ValueError): env["page_view"](rows, page, 20)
+        tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
+        funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"parse_page_options", "page_footer"}]
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), "page-options", "exec"), env)
+        page, contains, options = env["parse_page_options"]("2 sort=joinedAt:desc roleId=grol_test contains=usr_19")
+        footer = env["page_footer"](view, "gmembers", "grp_fixed", contains, options)
+        self.assertIn("#gmembers grp_fixed 3", footer)
+        self.assertIn("roleId=grol_test", footer)
+        self.assertIn("当前页", footer)
+        for remote in ({"roleId": "grol_test"}, {"sort": "joinedAt:desc"}, {"blocked": False},
+                       {"roleId": "grol_test", "sort": "joinedAt:asc"}):
+            text = env["page_footer"](view, "grequests" if "blocked" in remote else "gmembers", "grp_fixed", "local-only", remote)
+            remote_line = next(line for line in text.splitlines() if line.startswith("远端筛选："))
+            next_line = next(line for line in text.splitlines() if line.startswith("可能有下一页："))
+            self.assertNotIn("contains", remote_line)
+            self.assertNotIn("local-only", remote_line)
+            self.assertIn("contains=local-only", next_line)
+            self.assertIn("grp_fixed 3", next_line)
+            for key, value in remote.items():
+                expected = f"{key}={str(value).lower() if isinstance(value, bool) else value}"
+                self.assertIn(expected, remote_line)
+                self.assertIn(expected, next_line)
+        self.assertEqual(env["parse_page_options"]("2 blocked=true", requests=True)[2], {"blocked": True})
+        with self.assertRaises(ValueError): env["parse_page_options"]("remoteName=secret")
+
+
+    def test_actual_page_handlers_and_transport_parameter_contract(self):
+        import ast
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        source = ast.parse((ROOT / "utils/VRC/vrc_models.py").read_text(encoding="utf-8"))
+        nodes = [n for n in source.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in {"PageView", "page_view"}]
+        env = {"dataclass": __import__("dataclasses").dataclass}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "pages", "exec"), env)
+        tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
+        funcs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in
+                 {"parse_page_options", "page_footer", "handle_gmembers", "handle_grequests"}]
+        for f in funcs:
+            f.decorator_list = []
+            if isinstance(f, ast.AsyncFunctionDef):
+                for arg in f.args.args: arg.annotation = None
+                f.args.defaults = []
+        rows = [SimpleNamespace(id=str(i), userId="usr_"+str(i), roleIds=[]) for i in range(20)]
+        raw = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+        calls = []
+        async def target(*a): return "grp_fixed", a[-1]
+        async def call(*a, **k): calls.append((a, k)); return True, rows, None
+        env.update(ProtectedMatcher=lambda matcher,*a: matcher, gmembers_cmd=raw, grequests_cmd=raw,
+                   select_target=target, require_auth=AsyncMock(), get_vrc_client=lambda: SimpleNamespace(get_group_members="get_group_members", get_group_join_requests="get_group_join_requests"),
+                   call_authorized=call, send_long_message=AsyncMock(), format_error=lambda x:x)
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), "actual-pages", "exec"), env)
+        async def scenario():
+            for name, text in (("handle_gmembers", "2 roleId=grol_test contains=usr_19"),
+                               ("handle_grequests", "3 blocked=false")):
+                await env[name](object(), object(), *([{}] if name=="handle_gmembers" else []), SimpleNamespace(extract_plain_text=lambda:text))
+                self.assertEqual(calls[-1][0][3], "grp_fixed")
+                self.assertEqual(calls[-1][1]["offset"], 20 if name=="handle_gmembers" else 40)
+                message = env["send_long_message"].call_args.args[1]
+                self.assertIn("grp_fixed", message)
+                self.assertNotIn("共 20 人", message)
+                self.assertIn("可能有下一页", message)
+                self.assertEqual("排除API调用者" in message, name == "handle_gmembers")
+                rows.append(rows[0])
+                await env[name](object(), object(), *([{}] if name=="handle_gmembers" else []), SimpleNamespace(extract_plain_text=lambda:text))
+                over = env["send_long_message"].call_args.args[1]
+                self.assertIn("protocol_error", over)
+                self.assertNotIn("尾页；", over)
+                rows.pop()
+                original = list(rows)
+                rows.clear()
+                await env[name](object(), object(), *([{}] if name=="handle_gmembers" else []), SimpleNamespace(extract_plain_text=lambda:"1 contains=no-match"))
+                empty = env["send_long_message"].call_args.args[1]
+                self.assertIn("抓取0条；显示0条", empty)
+                self.assertIn("并非全群总数", empty)
+                rows.extend(original)
+        asyncio.run(scenario())
+        adapter = ast.parse((ROOT / "services/vrc_adapter.py").read_text(encoding="utf-8"))
+        transport = next(n for n in adapter.body if isinstance(n,ast.FunctionDef) and n.name=="_transport")
+        ns={"quote":__import__("urllib.parse",fromlist=["quote"]).quote}
+        exec(compile(ast.Module(body=[transport],type_ignores=[]),"page-transport","exec"),ns)
+        path, kwargs=ns["_transport"]("get_group_join_requests",{"group_id":"grp_fixed","n":20,"offset":40,"blocked":False})
+        self.assertEqual((path,kwargs),("/groups/grp_fixed/requests",{"params":{"n":20,"offset":40,"blocked":False}}))
+        self.assertEqual(ns["_transport"]("get_group_instances",{"group_id":"grp_fixed"})[1],{})
+
+
+    def test_production_core_adapter_oversized_page_rejected(self):
+        import asyncio
+        from types import ModuleType, SimpleNamespace
+        from unittest.mock import patch, AsyncMock
+        package = ModuleType("services"); package.__path__ = [str(ROOT / "services")]
+        auth = ModuleType("services.authorization"); auth.authorize = AsyncMock(return_value=(True, ""))
+        utils = ModuleType("utils"); utils.__path__ = [str(ROOT / "utils")]
+        vrc = ModuleType("utils.VRC"); vrc.__path__ = [str(ROOT / "utils/VRC")]
+        utils.get_vrc_client = lambda: facade
+        class Port:
+            generation=1
+            async def ensure_restored(self): return SimpleNamespace(status="authenticated")
+            def inspect_session(self): return SimpleNamespace(generation=1,state="authenticated",revision=0)
+            def lease(self):
+                from contextlib import asynccontextmanager
+                @asynccontextmanager
+                async def manager(): yield SimpleNamespace(generation=1)
+                return manager()
+        count=[21]; sent=[]
+        async def send(lease,method,path,**kwargs):
+            import httpx
+            sent.append((method,path,kwargs))
+            return httpx.Response(200,json=[{"id":str(i),"groupId":"grp_fixed","userId":"usr_"+str(i)} for i in range(count[0])])
+        facade=SimpleNamespace(auth=Port(),send_once=send)
+        with patch.dict(sys.modules,{"services":package,"services.authorization":auth,"utils":utils,"utils.VRC":vrc}):
+            spec=importlib.util.spec_from_file_location("services.vrc_adapter",ROOT/"services/vrc_adapter.py")
+            adapter=importlib.util.module_from_spec(spec);sys.modules[spec.name]=adapter;spec.loader.exec_module(adapter)
+            adapter._core=adapter.build_core(facade,auth.authorize)
+            adapter._core.limits=__import__("dataclasses").replace(adapter._core.limits,min_interval=.001)
+            async def scenario():
+                bot,event=SimpleNamespace(self_id=1),SimpleNamespace(user_id=42,group_id=7)
+                for action,operation in (("gmembers","get_group_members"),("grequests","get_group_join_requests")):
+                    ok,data,error=await adapter.call_vrc(bot,event,action,"grp_fixed",operation,"grp_fixed",n=20,offset=40)
+                    self.assertFalse(ok);self.assertIsNone(data);self.assertIn("protocol_error",error)
+                    self.assertEqual(sent[-1][2]["params"]["n"],20)
+                    self.assertEqual(sent[-1][2]["params"]["offset"],40)
+                import ast
+                tree=ast.parse((ROOT/"plugins/group_admin.py").read_text(encoding="utf-8"))
+                function=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="handle_grequests")
+                helpers=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in {"parse_page_options","page_footer"}]
+                function.decorator_list=[]
+                for arg in function.args.args: arg.annotation=None
+                function.args.defaults=[]
+                raw=SimpleNamespace(send=AsyncMock(),finish=AsyncMock())
+                async def target(*a): return "grp_fixed","3 blocked=false"
+                async def routed(b,e,action,target,op,*args,**kwargs): return await adapter.call_vrc(b,e,action,target,op,*args,**kwargs)
+                namespace={"grequests_cmd":raw,"ProtectedMatcher":lambda m,*a:m,"select_target":target,
+                           "require_auth":AsyncMock(),"get_vrc_client":lambda:SimpleNamespace(get_group_join_requests="get_group_join_requests"),
+                           "call_authorized":routed,"format_error":lambda x:x,"send_long_message":AsyncMock()}
+                exec(compile(ast.Module(body=helpers+[function],type_ignores=[]),"real-page-pipeline","exec"),namespace)
+                await namespace["handle_grequests"](bot,event,SimpleNamespace(extract_plain_text=lambda:"grp_fixed 3 blocked=false"))
+                self.assertIn("protocol_error",raw.finish.call_args.args[0])
+                namespace["send_long_message"].assert_not_awaited()
+                self.assertEqual(sent[-1][2]["params"],{"n":20,"offset":40,"blocked":False})
+                await adapter._core.close(.1)
+            asyncio.run(scenario())

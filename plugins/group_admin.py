@@ -3,6 +3,7 @@ from nonebot.adapters.onebot.v11 import Bot, MessageEvent, Message
 from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
 from typing import Optional
+from utils.VRC.vrc_models import page_view
 
 from utils import get_vrc_client, ensure_vrc_auth
 from services.vrc_adapter import call_vrc, prepare_confirmation
@@ -38,6 +39,45 @@ async def select_target(bot, event, matcher, action, text):
     return target, remaining
 
 
+def parse_page_options(text, *, requests=False):
+    """Explicit remote-supported filters; contains is CURRENT PAGE only."""
+    page, contains, options = 1, "", {}
+    for token in text.split():
+        if token.isascii() and token.isdecimal():
+            page = int(token)
+        elif token.startswith("contains="):
+            contains = token[9:]
+        elif not requests and token in {"sort=joinedAt:asc", "sort=joinedAt:desc"}:
+            options["sort"] = token[5:]
+        elif not requests and token.startswith("roleId=") and token[7:]:
+            options["roleId"] = token[7:]
+        elif requests and token in {"blocked=true", "blocked=false"}:
+            options["blocked"] = token[8:] == "true"
+        else:
+            raise ValueError("分页参数不支持；使用页码、contains=当前页筛选及已支持远端筛选")
+    if not 1 <= page <= 10000 or len(contains) > 100:
+        raise ValueError("页码或筛选长度超出范围")
+    return page, contains, options
+
+
+def page_footer(view, command, target, contains, options):
+    remote_filters = " ".join(f"{k}={str(v).lower() if isinstance(v, bool) else v}" for k, v in options.items())
+    next_command_filters = remote_filters
+    if contains:
+        next_command_filters += " contains=" + contains
+    if view.reason == "protocol_error_partial":
+        return f"\n响应超过请求页预算：抓取{view.fetched}条，未显示。protocol_error；完整性partial，不能判断尾页。"
+    text = f"\n本次抓取{view.fetched}条；显示{view.shown}条。{view.scope}。\n"
+    text += ("远端筛选：" + remote_filters.strip() + "。\n") if options else ""
+    text += "contains只筛选当前页，不代表全量筛选。\n" if contains else ""
+    text += "本页有重复ID，已去重；完整性partial。\n" if view.reason == "duplicate_ids_partial" else ""
+    if view.maybe_next:
+        text += f"可能有下一页：#{command} {target} {view.page+1} {next_command_filters}".rstrip()
+    else:
+        text += "本次遍历到当前尾页；并非全群总数或并发一致快照。"
+    return text
+
+
 # ── gmembers ──
 
 gmembers_cmd = on_command("gmembers", priority=5, block=True)
@@ -49,44 +89,24 @@ async def handle_gmembers(bot: Bot, event: MessageEvent, state: T_State,
     gmembers_cmd = ProtectedMatcher(globals()["gmembers_cmd"], bot, event, "gmembers")
     group_id, text = await select_target(bot, event, gmembers_cmd, "gmembers", args.extract_plain_text().strip())
     gmembers_cmd.target = group_id
-    parts = text.split()
-
-
+    try:
+        page, contains, options = parse_page_options(text)
+    except ValueError as error:
+        await gmembers_cmd.finish(str(error))
+        return
     await require_auth(gmembers_cmd)
-
-    page = int(parts[0]) if len(parts) > 0 and parts[0].isdigit() else 1
-
-    await gmembers_cmd.send("正在查询群成员...")
-
     client = get_vrc_client()
     success, data, error = await call_authorized(bot, event, "gmembers", group_id,
-        client.get_group_members,
-        group_id,
-        n=20,
-        offset=(page - 1) * 20,
-        _endpoint="get_group_members",
-    )
-
+        client.get_group_members, group_id, n=20, offset=(page-1)*20, **options)
     if not success:
-        await gmembers_cmd.finish(format_error(error or "未知错误"))
-
-    members = data
-    if not members:
-        await gmembers_cmd.finish(f"群组 {group_id} 没有成员")
-
-    msg = f"📋 群组成员 (第{page}页)\n"
-    msg += "=" * 24 + "\n"
-    for m in members[:20]:
-        msg += f"• {m.userId}\n"
-        if m.roleIds:
-            msg += f"  角色: {', '.join(m.roleIds[:3])}\n"
-        msg += "\n"
-
-    if len(members) == 20:
-        msg += f"📄 下一页: #gmembers {group_id} {page + 1}"
-    else:
-        msg += f"共 {len(members)} 人"
-
+        await gmembers_cmd.finish(format_error(error or "获取成员失败"))
+        return
+    view = page_view(data, page, 20, contains=contains, scope="远端成员当前页；排除API调用者")
+    msg = f"其他群成员（排除API调用者），第{page}页\n"
+    for member in view.items:
+        msg += f"• {member.userId}\n"
+        if member.roleIds: msg += "  角色：" + ", ".join(member.roleIds[:3]) + "\n"
+    msg += page_footer(view, "gmembers", group_id, contains, options)
     await send_long_message(gmembers_cmd, msg)
 
 
@@ -288,32 +308,21 @@ async def handle_grequests(bot: Bot, event: MessageEvent, args: Message = Comman
     grequests_cmd.target = group_id
 
 
-    await grequests_cmd.send("正在查询入群申请...")
-
+    try:
+        page, contains, options = parse_page_options(text, requests=True)
+    except ValueError as error:
+        await grequests_cmd.finish(str(error))
+        return
     await require_auth(grequests_cmd)
-
     client = get_vrc_client()
     success, data, error = await call_authorized(bot, event, "grequests", group_id,
-        client.get_group_join_requests,
-        group_id,
-        _endpoint="get_join_requests",
-    )
-
+        client.get_group_join_requests, group_id, n=20, offset=(page-1)*20, **options)
     if not success:
-        await grequests_cmd.finish(format_error(error or "获取申请列表失败"))
-
-    requests_list = data
-    if not requests_list:
-        await grequests_cmd.finish("当前没有待处理的入群申请")
-
-    msg = f"📋 入群申请 ({len(requests_list)}人)\n"
-    msg += "=" * 24 + "\n"
-    for i, req in enumerate(requests_list[:20], 1):
-        msg += f"{i}. {req.userId}\n"
-
-    if len(requests_list) > 20:
-        msg += f"\n... 还有 {len(requests_list) - 20} 条申请"
-
+        await grequests_cmd.finish(format_error(error or "获取申请失败"))
+        return
+    view = page_view(data, page, 20, contains=contains, scope="远端申请当前页")
+    msg = f"入群申请，第{page}页\n" + "\n".join(f"• {item.userId}" for item in view.items)
+    msg += page_footer(view, "grequests", group_id, contains, options)
     await send_long_message(grequests_cmd, msg)
 
 

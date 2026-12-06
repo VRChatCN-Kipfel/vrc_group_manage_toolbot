@@ -51,6 +51,14 @@ RoleService从实际CoreResult.session_generation取得数据来源，后续memb
 
 真实VRChat/QQ/HTTP/WS部署、ping/pong实帧、长期负载及真实角色/分页操作未授权验收。lookup公开策略未应用；可赋角色白名单/操作者远端能力及欢迎限制策略未决定，不用本地超管/显示名猜测替代。旧按ID删除公告仍停用，公告替换语义保留；Pydantic弃用未处理。缓存/回执不是权限或磁盘持久化，分页不能当全群一致快照。
 
+## 最终分页与成果状态
+
+角色独立签名提交58621b4be7bcc6db296c5d9d7a433c6a8af8b908，parent目标4fe493bb3308a1a953293a8a778008a487ae582d；8文件仅角色3路径、adapter角色hunk及四文档，Good signature。共享adapter分页transport/参数/n超量校验在第二提交，不混入角色；隔离暂存完整70测试通过，未改工作树源码来伪造通过。
+
+成员/申请用已查证n/offset及roleId/sort/blocked远端参数，contains仅当前页本地筛选；page_footer远端行不含contains，下一页命令保留canonical和全部选项。成员排除API调用者，满页仅可能下一页，不报全群总数；稳定ID去重partial，响应大于可信请求n拒绝/不显示超量、不判尾。实例单次响应本地10条分页，不发送远端n/offset；抓取/显示数量与当前页范围明确，无完整快照承诺。Core三态/ProtectedMatcher及角色spec身份保持，分页n检查显式短路角色路径。
+
+分页提交前最终完整73项测试4.537秒通过，测试/diff退出0。分页独立审查t59、角色稳定审查t60、最终绑定t61和队长t29准许离线交付，不是部署批准。认证协议/会话、Core队列/回执、独立WS、目标短码链接、单角色list/show/add/remove和上述分页均已形成分别签名的离线成果；set未提供、ID删公告停用、公开lookup未应用、角色白名单/欢迎限制策略未决定、真实服务及长稳未验收仍需另授权。分页提交hash由最终任务回执提供，其parent为角色提交。
+
 ## 离线证据
 
 | 证据 | 发现→修复 | 范围 |
