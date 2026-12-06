@@ -99,6 +99,20 @@ OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。grou
 
 是否让新成员的运行时限制名单影响自动欢迎属于产品策略，待用户确认；当前不能承诺该过滤生效。绑定仅作身份事实；是否要求操作者自身拥有 VRChat 群管理能力、可赋角色白名单，也需要独立产品策略，不用显示名猜测替代远端 Bot 权限。
 
+## 配置和恢复 VRChat 认证
+
+认证命令仅私聊处理，分别要求 `vrc.auth.login`、`vrc.auth.verify`、`vrc.auth.inspect`；SUPERUSERS 不是业务授权旁路。登录及2FA提交前再次查询授权，查询故障或撤权拒绝替换共享会话。
+
+- 配置 `VRC_USERNAME`、`VRC_PASSWORD` 供确认401后的密码登录使用。用户名、密码分别URL编码后再组成Basic；成功复用会话不创建新的密码登录会话。
+- 可配置敏感的 `VRC_AUTH_COOKIE`：它优先于默认私有存储 `data/auth_cookie.txt`，不是与磁盘拼接的第二套Cookie header。不要将认证材料写进日志、群聊或版本库。
+- 恢复在首次认证访问时执行 `GET /auth/user`，不是启动时自动密码登录。明确CurrentUser及可用auth后才保存；旧裸auth成功验证后迁移为JSON Cookie jar。损坏存储返回保存故障，不清空覆盖；网络、429或协议故障不直接降级为Basic。
+- `#vrclLogin cookie=<auth值>` 是候选验证，不保证跳过2FA；若返回挑战，按提示的请求ID及可用方式继续。`#2fa <请求ID> <方式> <代码>` 支持totp、emailOtp、otp恢复码，单一方式可只给代码。
+- 30秒仅为本地交互期限，不是远端Cookie有效期。取消使用 `#2fa cancel <请求ID>` 或 `#vrclLogin cancel <请求ID>`，不调用logout，也不撤销已提交会话。
+- 验证必须HTTP200且 `verified` 严格为true；同候选jar最终GET确认用户，不要求新Set-Cookie或设备记忆Cookie。提交时fresh授权后再次检查ID、期限、generation；保存失败保留旧磁盘及共享会话。
+- 共享会话换代后，旧client等最后一个在途租约退出才关闭。退出程序等待资源清理，不等于远端登出；关闭故障只暴露安全分类，失败资源仍由会话管理器持有并在关闭收尾时重试。
+
+完整API及离线证据见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段未启动真实Bot、Java、QQ或VRChat服务，未验收真实认证；请勿因离线通过直接部署。Core、WS及后续命令扩展不在本次交付范围。
+
 ## 测试与上线界限
 
 见 [测试说明](TESTING.md)。离线测试替代授权后端和网络，不能证明真实服务可用。升级到当前代码后，必须先在隔离部署完成权限授予与确认，禁止直接将旧数字策略当作自动迁移成功。回滚应恢复同一版本配套代码和私有数据备份；当前没有自动回滚官方写入的功能。

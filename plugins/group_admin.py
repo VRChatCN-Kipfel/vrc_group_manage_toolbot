@@ -12,8 +12,7 @@ from services.message_utils import format_success, format_error, send_long_messa
 
 async def require_auth(matcher, client=None):
     c = client or get_vrc_client()
-    if not c.config.auth_cookie:
-        await matcher.finish("⚠️ 尚未登录 VRChat API\n请先使用 #vrclLogin 或 #vrclLogin cookie=xxx")
+    await ensure_vrc_auth(matcher, c)
 
 
 async def call_authorized(bot, event, action, group_id, api_call, *args, **kwargs):

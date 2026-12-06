@@ -192,109 +192,555 @@ class AuthorizationTests(unittest.TestCase):
         asyncio.run(scenario())
 
 
-class CookieSessionTests(unittest.TestCase):
-    def test_candidate_failure_and_success_preserve_transition_boundary(self):
-        import ast
-        import copy
+class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import importlib
+        import tempfile
+        package = ModuleType("offline_vrc")
+        package.__path__ = [str(ROOT / "utils/VRC")]
+        self.modules = patch.dict(sys.modules, {"offline_vrc": package})
+        self.modules.start()
+        self.addCleanup(self.modules.stop)
+        self.auth_module = importlib.import_module("offline_vrc.auth_session")
+        self.cookies = importlib.import_module("offline_vrc.cookie_store")
+        self.directory = tempfile.TemporaryDirectory(prefix="auth-session-", dir="D:/.cache")
+        self.addCleanup(self.directory.cleanup)
+        self.sessions = []
+        self.clients = []
+        self.now = [100.0]
 
-        source = ast.parse((ROOT / "utils/VRC/vrc_client.py").read_text(encoding="utf-8"))
-        method = next(n for c in source.body if isinstance(c, ast.ClassDef) for n in c.body
-                      if isinstance(n, ast.AsyncFunctionDef) and n.name == "login_with_cookie")
-        candidates = []
-        outcome = [None]
-        save_failure = [False]
-        class Config(SimpleNamespace):
-            def model_copy(self, deep=False):
-                return copy.deepcopy(self)
-        class Candidate:
-            def __init__(self, config):
-                self.config = config
-                self.client = SimpleNamespace(aclose=AsyncMock())
-                self.close = AsyncMock()
-                candidates.append(self)
-            def _save_cookie(self):
-                if save_failure[0]:
-                    raise OSError("test persistence failure")
-            async def get_current_user(self):
-                if isinstance(outcome[0], Exception):
-                    raise outcome[0]
-                return outcome[0]
-        namespace = {"VRCClient": Candidate, "logger": SimpleNamespace(warning=lambda msg: None)}
-        exec(compile(ast.Module(body=[method], type_ignores=[]), "candidate-method", "exec"), namespace)
-        old = SimpleNamespace(aclose=AsyncMock())
-        shared = SimpleNamespace(config=Config(auth_cookie="test-original"), client=old,
-                                 _authenticated=True, _session_lock=asyncio.Lock(),
-                                 _cookie_file=Path("unused-test-path"))
-        async def scenario():
-            for result in (None, RuntimeError("test failure")):
-                outcome[0] = result
-                if isinstance(result, Exception):
-                    with self.assertRaises(RuntimeError):
-                        await namespace["login_with_cookie"](shared, "test-candidate")
+    async def asyncTearDown(self):
+        for session in self.sessions:
+            await session.close()
+
+    def make(self, handler, cookie=None, store=None):
+        import httpx
+        config = SimpleNamespace(base_url="https://example.invalid/api/1", timeout=1,
+                                 username="用户 :+/", password="密 码:+/", auth_cookie=cookie)
+        store = store or self.cookies.CookieStore(Path(self.directory.name) / (str(len(self.sessions)) + ".txt"), config.base_url)
+        def factory(**kwargs):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler), **kwargs)
+            self.clients.append(client)
+            return client
+        session = self.auth_module.AuthSession(config, store, client_factory=factory, clock=lambda: self.now[0])
+        self.sessions.append(session)
+        return session
+
+    @staticmethod
+    def response(data=None, status=200, cookie=None):
+        import httpx
+        return httpx.Response(status, json=data or {}, headers={"set-cookie": cookie} if cookie else {})
+
+    def user(self, name="test"):
+        return {"id": "usr_test-123", "displayName": name}
+
+    async def challenge(self, methods=("totp",), verification=True, final_fail=None, device=True):
+        self.seen = []
+        self.posts = 0
+        async def handler(request):
+            self.seen.append(request)
+            if request.method == "POST":
+                self.posts += 1
+                return self.response({"verified": verification}, cookie="twoFactorAuth=device; Path=/; Secure" if device else None)
+            if request.headers.get("authorization"):
+                return self.response({"requiresTwoFactorAuth": list(methods)}, cookie="auth=candidate; Path=/; Secure")
+            if "auth=candidate" in request.headers.get("cookie", ""):
+                if final_fail and final_fail[0]:
+                    final_fail[0] = False
+                    import httpx
+                    raise httpx.ConnectError("synthetic", request=request)
+                if self.posts:
+                    return self.response(self.user())
+                return self.response({"requiresTwoFactorAuth": list(methods)})
+            return self.response(status=401)
+        auth = self.make(handler)
+        result = await auth.begin_login("42")
+        self.assertEqual(result.status, "needs_2fa")
+        return auth, result
+
+    async def test_precise_methods_basic_and_same_jar_final_confirmation(self):
+        import base64
+        from urllib.parse import quote
+        endpoints = {"totp": "/api/1/auth/twofactorauth/totp/verify",
+                     "emailOtp": "/api/1/auth/twofactorauth/emailotp/verify",
+                     "otp": "/api/1/auth/twofactorauth/otp/verify"}
+        for method, device in (("totp", True), ("emailOtp", False), ("otp", False)):
+            with self.subTest(method=method):
+                auth, pending = await self.challenge((method,), device=device)
+                check = AsyncMock()
+                result = await auth.verify("42", pending.request_id, method,
+                                           "AbC-def9" if method == "otp" else "123456", check)
+                self.assertEqual(result.status, "authenticated")
+                check.assert_awaited_once()
+                post = next(r for r in self.seen if r.method == "POST")
+                self.assertEqual(post.url.path, endpoints[method])
+                import json
+                self.assertEqual(json.loads(post.content), {"code": "AbC-def9" if method == "otp" else "123456"})
+                self.assertIn("auth=candidate", post.headers["cookie"])
+                final = self.seen[-1]
+                self.assertNotIn("authorization", final.headers)
+                if device:
+                    self.assertIn("twoFactorAuth=device", final.headers["cookie"])
                 else:
-                    self.assertIsNone(await namespace["login_with_cookie"](shared, "test-candidate"))
-                self.assertIs(shared.client, old)
-                self.assertEqual(shared.config.auth_cookie, "test-original")
-                candidates[-1].close.assert_awaited_once()
-            outcome[0] = SimpleNamespace(id="test-user")
-            save_failure[0] = True
-            with self.assertRaises(OSError):
-                await namespace["login_with_cookie"](shared, "test-candidate")
-            self.assertIs(shared.client, old)
-            self.assertEqual(shared.config.auth_cookie, "test-original")
-            save_failure[0] = False
-            async def revoked():
-                raise PermissionError("test revoked")
-            with self.assertRaises(PermissionError):
-                await namespace["login_with_cookie"](shared, "test-candidate", before_commit=revoked)
-            self.assertIs(shared.client, old)
-            candidates[-1].close.assert_awaited_once()
-            user = await namespace["login_with_cookie"](shared, "test-candidate")
-            self.assertEqual(user.id, "test-user")
-            self.assertEqual(shared.config.auth_cookie, "test-candidate")
-            self.assertIsNot(shared.client, old)
-            self.assertIsNone(candidates[-1].client)
-            old.aclose.assert_awaited_once()
-        asyncio.run(scenario())
+                    self.assertNotIn("twoFactorAuth", final.headers["cookie"])
+                self.assertEqual(auth.config.auth_cookie, "candidate")
+                basic = next(r.headers["authorization"] for r in self.seen if "authorization" in r.headers)
+                expected = base64.b64encode((quote(auth.config.username, safe="") + ":" + quote(auth.config.password, safe="")).encode()).decode()
+                self.assertEqual(basic, "Basic " + expected)
 
-        # 同一集中回归核对密码/2FA只把候选凭据交给提交接口，不改共享状态。
-        methods = [n for c in source.body if isinstance(c, ast.ClassDef) for n in c.body
-                   if isinstance(n, ast.AsyncFunctionDef) and n.name in {"login", "verify_2fa"}]
-        responses = []
-        class HTTPClient:
-            def __init__(self, **kwargs):
-                pass
-            async def __aenter__(self):
-                return self
-            async def __aexit__(self, *args):
-                pass
-            async def get(self, *args, **kwargs):
-                return responses.pop(0)
-            async def post(self, *args, **kwargs):
-                return responses.pop(0)
-        env = {"Optional": __import__("typing").Optional,
-               "httpx": SimpleNamespace(AsyncClient=HTTPClient, BasicAuth=lambda *args: args),
-               "logger": SimpleNamespace(error=lambda message: None)}
-        exec(compile(ast.Module(body=methods, type_ignores=[]), "auth-methods", "exec"), env)
-        auth = SimpleNamespace(config=SimpleNamespace(username="test-user", password="test-password", auth_cookie="test-original", base_url="https://example.invalid", timeout=1),
-                               _pending_2fa_cookies={}, login_with_cookie=AsyncMock(return_value=object()))
-        def response(cookie=None, twofa=None, needs=False, status=200):
-            return SimpleNamespace(status_code=status, cookies={"auth": cookie, "twoFactorAuth": twofa},
-                                   json=lambda: {"requiresTwoFactorAuth": needs})
-        async def auth_flows():
-            check = AsyncMock()
-            responses[:] = [response(cookie="test-new")]
-            self.assertTrue(await env["login"](auth, user_id="42", before_commit=check))
-            auth.login_with_cookie.assert_awaited_with("test-new", before_commit=check)
-            responses[:] = [response(twofa="test-pending", needs=True)]
-            self.assertEqual(await env["login"](auth, user_id="42", before_commit=check), "need_2fa")
-            responses[:] = [response(twofa="test-verified"), response(cookie="test-final")]
-            self.assertTrue(await env["verify_2fa"](auth, "000000", user_id="42", before_commit=check))
-            self.assertNotIn("42", auth._pending_2fa_cookies)
-            self.assertEqual(auth.config.auth_cookie, "test-original")
-            responses[:] = [response(status=401)]
-            self.assertFalse(await env["login"](auth, before_commit=check))
-        asyncio.run(auth_flows())
+    async def test_protocol_union_verified_and_cookie_requirements(self):
+        for data in ({"requiresTwoFactorAuth": True}, {"requiresTwoFactorAuth": []},
+                     {"requiresTwoFactorAuth": ["totp", 1]},
+                     {"requiresTwoFactorAuth": ["totp"], **self.user()},
+                     {"id": "usr_test", "displayName": ""}):
+            self.assertEqual(self.auth_module.parse_user(data).status, "protocol_error")
+        self.assertEqual(self.auth_module.parse_user({"requiresTwoFactorAuth": ["unknown"]}).status, "unsupported_method")
+        for verified in (False, None, "true", 1):
+            auth, pending = await self.challenge(verification=verified)
+            result = await auth.verify("42", pending.request_id, None, "123456")
+            self.assertEqual(result.status, "invalid_code" if verified is False else "protocol_error")
+            self.assertEqual(self.posts, 1)
+            if verified is False:
+                self.assertIsNotNone(auth.pending("42"))
+            else:
+                self.assertIsNone(auth.pending("42"))
+        auth = self.make(lambda req: self.response({"requiresTwoFactorAuth": ["totp"]}, cookie="twoFactorAuth=not-auth; Path=/"))
+        result = await auth.begin_login("42")
+        self.assertEqual(result.status, "protocol_error")
+
+    async def test_explicit_method_retry_final_only_and_no_deadline_extension(self):
+        failure = [True]
+        auth, pending = await self.challenge(("totp", "emailOtp", "otp"), final_fail=failure)
+        self.assertEqual((await auth.verify("42", pending.request_id, None, "123456")).status, "unsupported_method")
+        self.assertEqual((await auth.verify("42", pending.request_id, "totp", "１２３４５６")).status, "invalid_input")
+        result = await auth.verify("42", pending.request_id, "totp", "123456")
+        self.assertEqual(result.status, "network_error")
+        self.assertEqual(auth.pending("42").expires_at, pending.expires_at)
+        result = await auth.verify("42", pending.request_id, "totp", "123456")
+        self.assertEqual(result.status, "authenticated")
+        self.assertEqual(self.posts, 1)
+
+    async def test_cancel_expiry_busy_and_stale_owner_id(self):
+        auth, pending = await self.challenge()
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def authorize():
+            entered.set()
+            await release.wait()
+        first = asyncio.create_task(auth.verify("42", pending.request_id, "totp", "123456", authorize))
+        await entered.wait()
+        self.assertEqual((await auth.verify("42", pending.request_id, "totp", "123456")).status, "busy")
+        self.now[0] = pending.expires_at
+        release.set()
+        self.assertEqual((await first).status, "expired")
+        self.assertIsNone(auth.active)
+        self.now[0] = 100
+        auth2, old = await self.challenge()
+        new = await auth2.begin_login("42")
+        self.assertEqual((await auth2.cancel("42", old.request_id)).status, "superseded")
+        self.assertEqual(auth2.pending("42").request_id, new.request_id)
+        self.assertEqual((await auth2.cancel("42", new.request_id)).status, "cancelled")
+        self.assertIsNone(auth2.pending("42"))
+
+    async def test_superseded_network_and_cross_owner_generation_cas(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def handler(req):
+            cookie = req.headers.get("cookie", "")
+            if "auth=slow" in cookie:
+                entered.set()
+                await release.wait()
+            if cookie:
+                return self.response(self.user(cookie))
+            return self.response(status=401)
+        auth = self.make(handler)
+        await auth.ensure_restored()
+        first = asyncio.create_task(auth.begin_cookie_login("42", "slow"))
+        await entered.wait()
+        new = await auth.begin_cookie_login("42", "fast")
+        self.assertEqual(new.status, "authenticated")
+        release.set()
+        self.assertEqual((await first).status, "superseded")
+        self.assertEqual(auth.config.auth_cookie, "fast")
+        entered.clear(); release.clear()
+        first = asyncio.create_task(auth.begin_cookie_login("other", "slow"))
+        await entered.wait()
+        self.assertEqual((await auth.begin_cookie_login("42", "newer")).status, "authenticated")
+        release.set()
+        self.assertEqual((await first).status, "session_changed")
+        self.assertEqual(auth.config.auth_cookie, "newer")
+
+    async def test_authorization_and_persistence_failure_preserve_disk_and_memory(self):
+        auth = self.make(lambda req: self.response(self.user()) if req.headers.get("cookie") else self.response(status=401))
+        self.assertEqual((await auth.begin_cookie_login("42", "old")).status, "authenticated")
+        old, generation = auth.active, auth.generation
+        disk = auth.store.path.read_bytes()
+        for failure in (PermissionError("revoked"), RuntimeError("fault")):
+            check = AsyncMock(side_effect=failure)
+            result = await auth.begin_cookie_login("42", "candidate", check)
+            self.assertEqual(result.status, "permission_denied")
+            self.assertIs(auth.active, old)
+        with patch.object(auth.store, "save", side_effect=OSError("synthetic")):
+            self.assertEqual((await auth.begin_cookie_login("42", "candidate")).status, "persistence_error")
+        self.assertIs(auth.active, old)
+        self.assertEqual(auth.generation, generation)
+        self.assertEqual(auth.store.path.read_bytes(), disk)
+
+    async def test_leased_old_client_and_old_401_cannot_poison_new_generation(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def handler(req):
+            if req.url.path.endswith("/business"):
+                entered.set(); await release.wait()
+                return self.response(status=401, cookie="auth=; Max-Age=0; Path=/")
+            return self.response(self.user()) if req.headers.get("cookie") else self.response(status=401)
+        auth = self.make(handler)
+        await auth.begin_cookie_login("42", "old")
+        old = auth.active.client
+        task = asyncio.create_task(auth.request("GET", "/business"))
+        await entered.wait()
+        await auth.begin_cookie_login("42", "new")
+        self.assertFalse(old.is_closed)
+        release.set()
+        import httpx
+        with self.assertRaises(httpx.HTTPStatusError):
+            await task
+        retirement = next(t for t in auth.tasks if getattr(t, "_vrc_retirement", False))
+        await retirement
+        self.assertTrue(old.is_closed)
+        self.assertEqual(auth.inspect(), "authenticated")
+        await auth.close()
+        self.assertEqual(auth.config.auth_cookie, "new")
+        self.assertIn("new", auth.store.path.read_text())
+
+    async def test_restore_legacy_json_explicit_priority_and_no_basic_on_failure(self):
+        for status in (429, 500):
+            seen = []
+            def handler(req):
+                seen.append(req)
+                return self.response(status=status)
+            auth = self.make(handler)
+            result = await auth.begin_login("42")
+            self.assertEqual(result.status, "rate_limited" if status == 429 else "protocol_error")
+            self.assertTrue(all("authorization" not in r.headers for r in seen))
+        auth = self.make(lambda req: self.response(self.user()))
+        auth.store.path.write_text("legacy", encoding="utf-8")
+        self.assertEqual((await auth.ensure_restored()).status, "authenticated")
+        self.assertEqual(auth.config.auth_cookie, "legacy")
+        self.assertTrue(auth.store.path.read_text().startswith("{"))
+        jar = self.cookies.deserialize(auth.store.path.read_text(), auth.config.base_url)
+        self.assertEqual(self.cookies.auth_value(jar, auth.user_url), "legacy")
+        auth2 = self.make(lambda req: self.response(self.user()), cookie="explicit")
+        auth2.store.path.write_text("disk", encoding="utf-8")
+        self.assertEqual((await auth2.ensure_restored()).status, "authenticated")
+        self.assertEqual(auth2.config.auth_cookie, "explicit")
+        auth3 = self.make(lambda req: self.response(self.user()))
+        auth3.store.path.write_text("{broken", encoding="utf-8")
+        self.assertEqual((await auth3.ensure_restored()).status, "persistence_error")
+        self.assertEqual(auth3.store.path.read_text(), "{broken")
+
+    async def test_cookie_scope_rotation_deletion_and_closed_resource_ownership(self):
+        jar = self.cookies.scoped_cookie("test", "https://example.invalid/api/1")
+        self.assertIsNone(self.cookies.auth_value(jar, "https://other.invalid/api/1/auth/user"))
+        self.assertIsNone(self.cookies.auth_value(jar, "http://example.invalid/api/1/auth/user"))
+        calls = []
+        def handler(req):
+            calls.append(req)
+            if req.url.path.endswith("/rotate"):
+                return self.response(self.user(), cookie="auth=rotated; Path=/; Secure")
+            if req.url.path.endswith("/delete"):
+                return self.response(self.user(), cookie="auth=; Max-Age=0; Path=/")
+            return self.response(self.user()) if req.headers.get("cookie") else self.response(status=401)
+        auth = self.make(handler, cookie="original")
+        await auth.ensure_restored()
+        await auth.request("GET", "/rotate")
+        self.assertEqual(auth.config.auth_cookie, "rotated")
+        await auth.request("GET", "/delete")
+        self.assertIsNone(auth.config.auth_cookie)
+        self.assertEqual(auth.inspect(), "unauthenticated")
+        with self.assertRaises(self.auth_module.SessionUnavailable):
+            await auth.request("POST", "/business")
+        await auth.close(); await auth.close()
+        self.assertTrue(all(client.is_closed for client in self.clients))
+        self.assertEqual((await auth.begin_login("42")).status, "closed")
+        self.assertFalse(any("logout" in str(r.url) or r.method == "DELETE" for r in calls))
+
+    async def test_legacy_guard_restoration_and_handler_safe_message(self):
+        import ast
+        tree = ast.parse((ROOT / "utils/__init__.py").read_text(encoding="utf-8"))
+        nodes = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        namespace = {"VRCClient": object}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "guards", "exec"), namespace)
+        seen = []
+        auth = self.make(lambda req: seen.append(req) or self.response(status=401))
+        facade = SimpleNamespace(inspect=auth.inspect, ensure_restored=auth.ensure_restored)
+        self.assertIsNone(namespace["check_vrc_auth"](facade))
+        self.assertIsNotNone(await namespace["check_vrc_auth_restored"](facade))
+        self.assertIsNotNone(namespace["check_vrc_auth"](facade))
+        with self.assertRaises(self.auth_module.SessionUnavailable):
+            await auth.request("POST", "/write")
+        self.assertTrue(all(req.method == "GET" for req in seen))
+        tree = ast.parse((ROOT / "plugins/group_manager.py").read_text(encoding="utf-8"))
+        message = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "auth_message")
+        env = {}
+        exec(compile(ast.Module(body=[message], type_ignores=[]), "safe-message", "exec"), env)
+        result = self.auth_module.AuthResult("needs_2fa", request_id="opaque", methods=("emailOtp", "otp"))
+        text = env["auth_message"](result)
+        self.assertIn("emailOtp", text); self.assertIn("opaque", text)
+        self.assertNotIn("_pending_2fa_users", (ROOT / "plugins/group_manager.py").read_text(encoding="utf-8"))
+
+    async def test_cancel_final_get_and_shutdown_superseded_inflight(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def handler(req):
+            cookie = req.headers.get("cookie", "")
+            if "auth=slow" in cookie:
+                entered.set()
+                await release.wait()
+            return self.response(self.user()) if cookie else self.response(status=401)
+        auth = self.make(handler)
+        await auth.ensure_restored()
+        slow = asyncio.create_task(auth.begin_cookie_login("42", "slow"))
+        await entered.wait()
+        await auth.begin_cookie_login("42", "fast")
+        await auth.close()
+        self.assertTrue(slow.cancelled())
+        self.assertTrue(all(client.is_closed for client in self.clients))
+        self.assertEqual(auth.config.auth_cookie, "fast")
+        auth2, pending = await self.challenge()
+        entered2 = asyncio.Event()
+        original = auth2._user
+        async def blocked(client, **kwargs):
+            entered2.set()
+            await asyncio.Event().wait()
+        auth2._user = blocked
+        verify = asyncio.create_task(auth2.verify("42", pending.request_id, "totp", "123456"))
+        await entered2.wait()
+        self.assertEqual((await auth2.cancel("42", pending.request_id)).status, "cancelled")
+        self.assertTrue(verify.cancelled())
+        self.assertIsNone(auth2.active)
+        auth2._user = original
+
+    async def test_active_reuse_and_restore_network_retry_never_blind_basic(self):
+        import httpx
+        seen, fail = [], [True]
+        def handler(req):
+            seen.append(req)
+            if fail[0]:
+                fail[0] = False
+                raise httpx.ConnectError("synthetic", request=req)
+            return self.response(self.user())
+        auth = self.make(handler, cookie="saved")
+        self.assertEqual((await auth.ensure_restored()).status, "network_error")
+        self.assertEqual((await auth.begin_login("42")).status, "authenticated")
+        generation = auth.generation
+        count = len(seen)
+        self.assertEqual((await auth.begin_login("42")).status, "authenticated")
+        self.assertEqual(auth.generation, generation)
+        self.assertEqual(len(seen), count + 1)
+        self.assertTrue(all("authorization" not in r.headers for r in seen))
+
+    async def test_atomic_replace_failure_and_path_scope(self):
+        auth = self.make(lambda req: self.response(self.user()))
+        auth.store.path.write_text("old", encoding="utf-8")
+        jar = self.cookies.scoped_cookie("new", auth.config.base_url)
+        with patch.object(self.cookies.os, "replace", side_effect=OSError("synthetic")):
+            with self.assertRaises(OSError):
+                auth.store.save(jar)
+        self.assertEqual(auth.store.path.read_text(), "old")
+        self.assertEqual(list(auth.store.path.parent.glob("*.tmp")), [])
+        cookie = next(iter(jar.jar))
+        jar.jar.clear()
+        cookie.path = "/different"
+        jar.jar.set_cookie(cookie)
+        self.assertIsNone(self.cookies.auth_value(jar, auth.user_url))
+        payload = self.cookies.serialize(jar, auth.config.base_url)
+        changed = payload.replace("example.invalid", "foreign.invalid")
+        with self.assertRaises(ValueError):
+            self.cookies.deserialize(changed, auth.config.base_url)
+
+    async def test_cold_restore_baseline_and_invalid_user_observation(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def handler(req):
+            if not req.headers.get("cookie"):
+                entered.set()
+                await release.wait()
+                return self.response(status=401)
+            return self.response(self.user())
+        auth = self.make(handler)
+        first = asyncio.create_task(auth.begin_cookie_login("first", "first"))
+        await entered.wait()
+        second = asyncio.create_task(auth.begin_cookie_login("second", "second"))
+        # Establish the second waiter without sleeping for arbitrary wall time.
+        while "second" not in auth.attempts:
+            await asyncio.sleep(0)
+        release.set()
+        results = await asyncio.gather(first, second)
+        self.assertEqual([r.status for r in results], ["authenticated", "session_changed"])
+        self.assertEqual(auth.restore_generation, 0)
+        self.assertEqual(auth.config.auth_cookie, "first")
+        self.assertIn("first", auth.store.path.read_text())
+        for data, status in (({"requiresTwoFactorAuth": ["totp"]}, "needs_2fa"),
+                             ({"id": "usr_test", "displayName": ""}, "protocol_error")):
+            for probe in ("request", "login"):
+                with self.subTest(data=data, probe=probe):
+                    changed = [False]
+                    def handler(req):
+                        return self.response(data if changed[0] else self.user())
+                    other = self.make(handler, cookie="saved")
+                    await other.ensure_restored()
+                    disk = other.store.path.read_bytes()
+                    changed[0] = True
+                    if probe == "request":
+                        with self.assertRaisesRegex(self.auth_module.SessionUnavailable, status):
+                            await other.request("GET", "/auth/user")
+                    else:
+                        self.assertEqual((await other.begin_login("42")).status, status)
+                    self.assertEqual(other.inspect(), "unauthenticated")
+                    with self.assertRaises(self.auth_module.SessionUnavailable):
+                        await other.request("POST", "/business")
+                    self.assertEqual(other.store.path.read_bytes(), disk)
+
+    async def test_cleanup_failure_aggregation_and_post_cancellation(self):
+        auth, pending = await self.challenge()
+        candidate = auth.attempts["42"]
+        client, timer = candidate.client, candidate.timer
+        track = auth._track
+        cleanup = []
+        def cancel_before_first_step(coroutine):
+            # Queue cancellation first; verify still registers run synchronously.
+            cleanup.append(asyncio.create_task(auth.cancel("42", pending.request_id)))
+            return track(coroutine)
+        auth._track = cancel_before_first_step
+        with self.assertRaises(asyncio.CancelledError):
+            await auth.verify("42", pending.request_id, "totp", "123456")
+        result = await cleanup[0]
+        auth._track = track
+        self.assertEqual(result.status, "cancelled")
+        self.assertNotIn("42", auth.attempts)
+        self.assertFalse(candidate.busy)
+        self.assertIsNone(candidate.task)
+        self.assertIsNone(candidate.client)
+        self.assertTrue(client.is_closed)
+        self.assertTrue(timer.done())
+        self.assertEqual(self.posts, 0)
+        self.assertFalse(auth.tasks)
+        for action in ("cancel", "close"):
+            auth, pending = await self.challenge()
+            entered, exiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            client = auth.attempts["42"].client
+            original = client.request
+            async def blocked(method, path, **kwargs):
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    exiting.set()
+                    await release.wait()
+                    raise
+            client.request = blocked
+            task = asyncio.create_task(auth.verify("42", pending.request_id, "totp", "123456"))
+            await entered.wait()
+            cleanup = asyncio.create_task(auth.cancel("42", pending.request_id) if action == "cancel" else auth.close())
+            await exiting.wait()
+            self.assertFalse(client.is_closed)
+            self.assertFalse(cleanup.done())
+            release.set()
+            await cleanup
+            self.assertTrue(task.cancelled())
+            self.assertTrue(client.is_closed)
+            client.request = original
+        auth = self.make(lambda req: self.response(self.user()) if req.headers.get("cookie") else self.response(status=401))
+        await auth.begin_cookie_login("42", "old")
+        old = auth.active.client
+        original = old.aclose
+        close_calls = []
+        async def fails_once():
+            close_calls.append(1)
+            if len(close_calls) == 1:
+                raise RuntimeError("sensitive synthetic exception")
+            await original()
+        old.aclose = fails_once
+        await auth.begin_cookie_login("42", "new")
+        retired = next(t for t in auth.tasks if getattr(t, "_vrc_retirement", False))
+        await retired
+        self.assertIn(old, auth.owned_clients)
+        with self.assertRaisesRegex(self.auth_module.SessionUnavailable, "^client_cleanup_failed$"):
+            await auth.close()
+        self.assertTrue(all(c.is_closed for c in self.clients))
+        self.assertFalse(auth.owned_clients)
+        self.sessions.remove(auth)  # expected stable close failure already asserted
+
+    async def test_natural_timer_and_full_handler_fresh_authorization(self):
+        auth, pending = await self.challenge()
+        candidate = auth.attempts["42"]
+        candidate.timer.cancel()
+        await asyncio.gather(candidate.timer, return_exceptions=True)
+        import time
+        auth.clock = time.monotonic
+        candidate.deadline = auth.clock() + 0.01
+        candidate.timer = auth._track(auth._expire(candidate))
+        client = candidate.client
+        await candidate.timer
+        self.assertIsNone(auth.pending("42"))
+        self.assertTrue(client.is_closed)
+        auth, pending = await self.challenge()
+        import importlib.util
+        class Matcher:
+            def handle(self):
+                return lambda f: f
+            send = AsyncMock()
+            finish = AsyncMock()
+        matcher = Matcher()
+        nb = ModuleType("nonebot")
+        nb.on_command = lambda *a, **k: matcher
+        nb.logger = SimpleNamespace()
+        adapter = ModuleType("nonebot.adapters.onebot.v11")
+        for name in ("MessageEvent", "GroupMessageEvent", "PrivateMessageEvent", "Bot", "Message"):
+            setattr(adapter, name, object)
+        params = ModuleType("nonebot.params")
+        params.CommandArg = lambda: None
+        utils = ModuleType("utils")
+        async def verify(code, user_id, request_id, method, before_commit):
+            return await auth.verify(user_id, request_id, method, code, before_commit)
+        utils.get_vrc_client = lambda: SimpleNamespace(pending=auth.pending, verify_2fa=verify)
+        utils.check_vrc_auth_restored = AsyncMock()
+        services = ModuleType("services"); services.__path__ = []
+        guard = ModuleType("services.api_guard"); guard.api_guard = object()
+        messages = ModuleType("services.message_utils")
+        messages.format_error = lambda x: x
+        messages.send_long_message = AsyncMock()
+        authorization = ModuleType("services.authorization")
+        authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked"), (True, ""), (False, "revoked")])
+        authorization.resolve_target = lambda *a: None
+        with patch.dict(sys.modules, {"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
+                        "nonebot.params": params, "utils": utils, "services": services,
+                        "services.api_guard": guard, "services.message_utils": messages,
+                        "services.authorization": authorization}):
+            spec = importlib.util.spec_from_file_location("offline_group_manager", ROOT / "plugins/group_manager.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            await module.handle_vrc_2fa(object(), SimpleNamespace(user_id=42),
+                    SimpleNamespace(extract_plain_text=lambda: pending.request_id + " totp 123456"))
+            # Same full handler must safely render a candidate cleanup failure.
+            auth2, pending2 = await self.challenge()
+            failed_client = auth2.attempts["42"].client
+            original_close = failed_client.aclose
+            fail = [True]
+            async def fail_once():
+                if fail[0]:
+                    fail[0] = False
+                    raise RuntimeError("secret cleanup exception")
+                await original_close()
+            failed_client.aclose = fail_once
+            auth = auth2
+            await module.handle_vrc_2fa(object(), SimpleNamespace(user_id=42),
+                    SimpleNamespace(extract_plain_text=lambda: pending2.request_id + " totp 123456"))
+            self.assertNotIn("secret", matcher.finish.call_args.args[0])
+            self.assertIn(failed_client, auth.owned_clients)
+            with self.assertRaisesRegex(self.auth_module.SessionUnavailable, "^client_cleanup_failed$"):
+                await auth.close()
+            self.sessions.remove(auth)
+        self.assertEqual(authorization.authorize.await_count, 4)
+        self.assertIn("提交前授权未通过", matcher.finish.call_args_list[0].args[0])
+        self.assertNotIn("123456", matcher.finish.call_args.args[0])
+        self.assertIsNone(auth.active)
 
 
 if __name__ == "__main__":

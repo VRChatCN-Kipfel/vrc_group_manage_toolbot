@@ -78,10 +78,16 @@ python run.py
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
-| `#vrclLogin` | 直接发 | 用户名+密码登录，自动检测 2FA |
-| `#2fa <验证码>` | `#2fa 123456` | 提交 TOTP 两步验证码 |
-| `#vrclLogin cookie=xxx` | `#vrclLogin cookie=authcookie_xxx` | 浏览器复制 cookie 直登，跳过 2FA |
-| `#vrcCheck` | 直接发 | 检查当前登录状态，不触发重认证 |
+| `#vrclLogin` | 直接发 | 优先验证并复用已有 Cookie；确认 401 后才使用配置的用户名和密码 |
+| `#2fa <请求ID> <方式> <代码>` | 使用登录提示中的请求ID，方式为 `totp`、`emailOtp` 或 `otp` | 只接受服务端声明的方法；`otp` 为恢复码 |
+| `#2fa <代码>` | 单一可用方式时可省略ID和方式 | 使用处理器入口取得的当前请求ID，不在提交时改取新请求 |
+| `#2fa cancel <请求ID>` | 或 `#vrclLogin cancel <请求ID>` | 取消本地候选，不调用远端登出 |
+| `#vrclLogin cookie=<auth值>` | 可兼容 `cookie=auth=<值>` | 验证候选 Cookie；不保证跳过 2FA，成功确认并授权后才替换共享会话 |
+| `#vrcCheck` | 直接发 | 先恢复并检查当前用户；不发送 Basic 密码登录 |
+
+2FA 本地交互期限默认30秒，重试不延长；多种方式必须明确选择。`totp`/`emailOtp` 本地要求6位ASCII数字；恢复码保持原字符，非空、无空白且最多128字符。错误码、限速及网络故障有不同安全提示；验证已成功而最终用户查询遇到网络或限速故障时，可在原期限内重试用户查询，不重复提交代码。登录和2FA提交前再次检查 OBLP 授权，撤权或请求/会话换代时拒绝提交。
+
+首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列、WS及短码/角色/分页扩展留待后续阶段。
 
 ### 查询命令
 
@@ -170,7 +176,9 @@ VRChat-Group-Instance-Manage/
 │
 ├── utils/                  # 后端
 │   └── VRC/
-│       ├── vrc_client.py   # VRChat API HTTP 客户端
+│       ├── vrc_client.py   # 业务API门面，委托会话租约
+│       ├── auth_session.py # 候选认证、提交、会话及资源所有权
+│       ├── cookie_store.py # 敏感Cookie jar私有原子存储
 │       ├── vrc_config.py   # 配置模型
 │       └── vrc_models.py   # Pydantic 数据模型
 │
@@ -200,7 +208,9 @@ VRChat-Group-Instance-Manage/
 
 ## 速率限制
 
-所有 VRChat API 请求受以下保护：
+旧业务 `api_guard` 的保护说明如下；它不统一覆盖认证请求，不能当作服务端额度保证。认证请求不自动循环重试，429返回安全分类及可用的 Retry-After，需在原期限内显式重试。`VRC_REQUEST_DELAY` 尚未驱动认证请求；统一队列及读写重试契约由后续Core阶段处理。
+
+旧业务路径的保护：
 
 - 最小请求间隔 1.5 秒
 - 遇到 429（限速）自动指数退避重试（2s → 4s → 8s，最多 3 次）

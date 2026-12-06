@@ -3,13 +3,11 @@
 提供查询群组实例、用户状态等功能
 """
 
-import asyncio
-
 from nonebot import on_command, logger
 from nonebot.adapters.onebot.v11 import MessageEvent, GroupMessageEvent, PrivateMessageEvent, Bot, Message
 from nonebot.params import CommandArg
 
-from utils import get_vrc_client, check_vrc_auth
+from utils import get_vrc_client, check_vrc_auth_restored
 from services.api_guard import api_guard
 from services.message_utils import format_error, send_long_message
 from services.authorization import authorize, resolve_target
@@ -38,7 +36,7 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
 
     msg = ""
     client = get_vrc_client()
-    err = check_vrc_auth(client)
+    err = await check_vrc_auth_restored(client)
     if err:
         await group_instances.finish(err)
         return
@@ -103,7 +101,7 @@ async def handle_user_location(bot: Bot, event: MessageEvent, args: Message = Co
     
     msg = ""
     client = get_vrc_client()
-    err = check_vrc_auth(client)
+    err = await check_vrc_auth_restored(client)
     if err:
         await user_location.finish(err)
         return
@@ -146,15 +144,28 @@ vrc_login = on_command("vrclLogin", priority=5)
 # 两步验证命令
 vrc_2fa = on_command("2fa", priority=5)
 
-_pending_2fa_users: set[str] = set()
-_pending_2fa_tasks: dict[str, asyncio.Task] = {}
-
-
-async def _clear_2fa_after(user_id: str, seconds: int):
-    await asyncio.sleep(seconds)
-    _pending_2fa_users.discard(user_id)
-    _pending_2fa_tasks.pop(user_id, None)
-    get_vrc_client()._pending_2fa_cookies.pop(user_id, None)
+def auth_message(result):
+    if result.status == "authenticated":
+        return f"登录成功！欢迎, {result.user.displayName}"
+    if result.status == "needs_2fa":
+        methods = ", ".join(result.methods)
+        return (f"需要两步验证，可用方式：{methods}。本地交互期限为30秒，不因重试延长。\n"
+                f"#2fa {result.request_id} <方式> <验证码或恢复码>\n"
+                f"取消：#2fa cancel {result.request_id}")
+    errors = {
+        "busy": "此请求正在验证，请勿重复提交", "invalid_input": "输入格式不正确",
+        "invalid_credentials": "认证凭据无效或已过期", "invalid_code": "验证码不正确，可在原期限内重试",
+        "unsupported_method": "请明确选择服务端提供的可用验证方式",
+        "expired": "本地验证请求已到期，请重新登录", "cancelled": "本地验证请求已取消",
+        "superseded": "请求ID已失效，请使用当前登录请求", "session_changed": "共享会话已换代，请重新登录",
+        "permission_denied": "提交前授权未通过", "rate_limited": "服务端限速，请稍后在原期限内重试",
+        "network_error": "网络请求未完成，可在原期限内重试", "protocol_error": "认证响应不符合协议",
+        "persistence_error": "认证状态保存失败，未替换会话", "closed": "客户端已关闭",
+    }
+    message = errors.get(result.status, "认证未完成")
+    if result.methods:
+        message += "；可用方式：" + ", ".join(result.methods)
+    return message + "。原会话未被此失败请求替换。"
 
 
 @vrc_login.handle()
@@ -162,63 +173,27 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
     allowed, error_msg = await authorize(bot, event, "vrclLogin")
     if not allowed:
         await vrc_login.finish(error_msg)
-
+        return
     text = args.extract_plain_text().strip()
-
-    # Cookie 直登
-    if text.startswith("cookie="):
-        cookie = text[7:].strip()
-        if not cookie:
-            await vrc_login.finish("用法: #vrclLogin cookie=authcookie_xxxx")
-            return
+    client = get_vrc_client()
+    owner = str(event.user_id)
+    async def recheck():
+        allowed, message = await authorize(bot, event, "vrclLogin")
+        if not allowed:
+            raise PermissionError(message)
+    if text.startswith("cancel "):
+        result = await client.cancel(owner, text.split(maxsplit=1)[1])
+    elif text.startswith("cookie="):
+        cookie = text[7:]
         if cookie.startswith("auth="):
             cookie = cookie[5:]
-
-        await vrc_login.send("正在验证 Cookie...")
-        client = get_vrc_client()
-        async def recheck_login():
-            allowed, error_msg = await authorize(bot, event, "vrclLogin")
-            if not allowed:
-                raise PermissionError(error_msg)
-        try:
-            user = await client.login_with_cookie(cookie, before_commit=recheck_login)
-        except Exception:
-            logger.warning("候选 Cookie 验证失败，原会话未替换")
-            await vrc_login.finish("Cookie 验证未完成，原登录会话保留。")
-            return
-        if user:
-            await vrc_login.finish(f"登录成功！欢迎, {user.displayName}")
-        else:
-            await vrc_login.finish("Cookie 无效或已过期，原登录会话保留。")
+        result = await client.login_with_cookie(cookie, user_id=owner, before_commit=recheck)
+    elif text:
+        await vrc_login.finish("用法：#vrclLogin 或 #vrclLogin cookie=<auth值>")
         return
-
-    # 正常登录
-    await vrc_login.send("正在登录 VRChat API...")
-
-    try:
-        client = get_vrc_client()
-        async def recheck_password_login():
-            allowed, error_msg = await authorize(bot, event, "vrclLogin")
-            if not allowed:
-                raise PermissionError(error_msg)
-        result = await client.login(user_id=str(event.user_id), before_commit=recheck_password_login)
-    except Exception as e:
-        logger.error("VRChat 登录异常")
-        await vrc_login.finish("登录未完成，请检查服务状态。")
-        return
-
-    if result == "need_2fa":
-        user_key = str(event.user_id)
-        existing = _pending_2fa_tasks.pop(user_key, None)
-        if existing:
-            existing.cancel()
-        _pending_2fa_users.add(user_key)
-        _pending_2fa_tasks[user_key] = asyncio.create_task(_clear_2fa_after(user_key, 30))
-        await vrc_login.send("⚠️ 需要两步验证 (TOTP)，请在 30 秒内使用 #2fa <6位验证码>")
-        await vrc_login.finish()
-        return
-
-    await _finish_login(vrc_login, get_vrc_client(), result)
+    else:
+        result = await client.login(user_id=owner, before_commit=recheck)
+    await vrc_login.finish(auth_message(result))
 
 
 @vrc_2fa.handle()
@@ -226,56 +201,29 @@ async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandA
     allowed, error_msg = await authorize(bot, event, "2fa")
     if not allowed:
         await vrc_2fa.finish(error_msg)
-
-    user_key = str(event.user_id)
-    if user_key not in _pending_2fa_users:
-        await vrc_2fa.finish("当前没有待处理的两步验证，请先使用 #vrclLogin")
         return
-
-    code = args.extract_plain_text().strip()
-    if len(code) != 6 or not code.isdigit():
-        await vrc_2fa.finish("验证码应为 6 位数字（如 #2fa 123456）")
+    owner = str(event.user_id)
+    client = get_vrc_client()
+    view = client.pending(owner)  # Freeze ID at handler entry; never reacquire in callback.
+    parts = args.extract_plain_text().strip().split()
+    if len(parts) == 2 and parts[0] == "cancel":
+        result = await client.cancel(owner, parts[1])
+        await vrc_2fa.finish(auth_message(result))
         return
-
-    await vrc_2fa.send("正在验证两步验证码...")
-
-    try:
-        client = get_vrc_client()
-        async def recheck_2fa():
-            allowed, error_msg = await authorize(bot, event, "2fa")
-            if not allowed or user_key not in _pending_2fa_users:
-                raise PermissionError(error_msg or "两步验证请求已过期")
-        result = await client.verify_2fa(code, user_id=str(event.user_id), before_commit=recheck_2fa)
-    except Exception as e:
-        logger.error("VRChat 两步验证异常")
-        _pending_2fa_users.discard(user_key)
-        await vrc_2fa.finish("验证未完成，请重新发起登录。")
-        return
-
-    _pending_2fa_users.discard(user_key)
-    task = _pending_2fa_tasks.pop(user_key, None)
-    if task:
-        task.cancel()
-    if result is True:
-        await _finish_login(vrc_2fa, get_vrc_client(), True)
+    if len(parts) == 3:
+        request_id, method, code = parts
+    elif len(parts) == 1 and view and len(view.methods) == 1:
+        request_id, method, code = view.request_id, view.methods[0], parts[0]
     else:
-        await vrc_2fa.send("❌ 验证码错误或已过期，请重新 #vrclLogin 获取新验证码")
-
-
-async def _finish_login(matcher, client, result):
-    if result is True:
-        try:
-            user = await client.get_current_user()
-        except Exception as e:
-            logger.error(f"获取用户信息失败: {e}")
-            await matcher.finish("登录成功但无法获取用户信息")
-            return
-        if user:
-            await matcher.finish(f"登录成功！欢迎, {user.displayName}")
-        else:
-            await matcher.finish("登录成功但无法获取用户信息")
-    else:
-        await matcher.finish("登录失败，请检查 .env 中的配置")
+        await vrc_2fa.finish("用法：#2fa <请求ID> <方式> <验证码或恢复码>；取消：#2fa cancel <请求ID>")
+        return
+    async def recheck():
+        allowed, message = await authorize(bot, event, "2fa")
+        if not allowed:
+            raise PermissionError(message)
+    result = await client.verify_2fa(code, user_id=owner, request_id=request_id,
+                                     method=method, before_commit=recheck)
+    await vrc_2fa.finish(auth_message(result))
 
 
 # 登录状态检查
@@ -289,8 +237,9 @@ async def handle_vrc_check(bot: Bot, event: MessageEvent):
         await vrc_check.finish(error_msg)
 
     client = get_vrc_client()
-    if not client.config.auth_cookie:
-        await vrc_check.finish("❌ 未登录，请使用 #vrclLogin")
+    restored = await client.ensure_restored()
+    if restored.status != "authenticated":
+        await vrc_check.finish(auth_message(restored))
         return
 
     await vrc_check.send("正在检查登录状态...")
@@ -302,6 +251,6 @@ async def handle_vrc_check(bot: Bot, event: MessageEvent):
         else:
             msg = "❌ 认证已过期，请使用 #vrclLogin 重新登录"
     except Exception as e:
-        msg = f"❌ 检查失败: {str(e)[:50]}"
+        msg = "❌ 检查未完成，请稍后重试"
 
     await vrc_check.finish(msg)
