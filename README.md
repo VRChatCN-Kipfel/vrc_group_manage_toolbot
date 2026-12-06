@@ -129,7 +129,7 @@ python run.py
 | `#gkick <用户ID>` | `#gkick usr_xxx` | 从**选定目标**的群组踢出成员（二次确认） |
 | `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
 | `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
-| `#grole` | 旧格式只提示停用 | 旧整表角色PUT未获协议支持；角色增删留待后续阶段 |
+| `#grole [目标] list/show/add/remove` | `#grole grp_x add usr_x grol_x` | 精确角色ID或名称；add/remove预览后yes，单角色操作，不提供set/CAS |
 | `#grequests` | 直接发送 | 查看**选定目标**的群组入群申请 |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |

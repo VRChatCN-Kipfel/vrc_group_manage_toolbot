@@ -33,11 +33,23 @@ parse_target只本地解析grp_、3–6位字母数字短码/四位discriminator
 
 authorize_bounded(bot,event,action,**context)是显式纯授权端口，沿真实OBLP函数、不构造matcher。和发送共享DeliveryLifecycle的128容量/10秒预算，登记整个授权等待；stop取消await，清理await后再次检查closed，不发布旧allow。lookup/selector/instances/绑定初次和GET后提交前均接入；closed/capacity/timeout/unavailable/permission_denied不返回缓存或继续保存。不冒称全部非目标authorize也已统一。
 
-bindgroup支持目标和显式QQ；固定真实来源QQ/目标QQ、GET确认群、提交前fresh授权及旧映射复查，不改业务存储引擎。grp_直接canonical也不因此获得业务权限。旧角色整表功能仍停用，角色和分页尚未交付；未审查group_roles不进入这两个提交。
+bindgroup支持目标和显式QQ；固定真实来源QQ/目标QQ、GET确认群、提交前fresh授权及旧映射复查，不改业务存储引擎。grp_直接canonical也不因此获得业务权限。当时角色和分页尚未交付，未审查group_roles未进入WS/目标两个提交；最终角色/分页状态见下方分步记录，旧整表角色路径仍不启用。
 
 **lookup公开部署策略未应用：** OBLP注册default=True不支持，节点只default=False声明。运营者确认后可在真实LuckPerms执行 `/lp group default permission set vrc.group.lookup true`，这是部署示例而非本轮执行。只授予查找，不授予管理，仍先检查blocked；可用上下文收窄。无lookup节点的短码查找拒绝，本地不旁路。
 
 目标独立复审t49通过，哈希group_target=F8111DED69B63B31BEFD8D661835B0711F5B98358F43E694B89C1438C8D07C10，message_utils=4694AD81BC5BBACF8CB24F0217B1D9D2F1D47F8FE414240FB7C6DDE1E136EE27，test_group_features=3E33F2C0F1A0F45313834812C142C14088F298182150AC661AB65FB4ECD48795，test_authorization=01E6716B9F4275DBE3F244B743890B930B2400F51125B3383ADB7ED6439020A7。当前工作树哈希已核对，未代实现或扩权限。两个分支使用既定公共Core接口，共享源文件修改归属目标提交，WS四路径单独提交；后续接口修改先由队长协调。
+
+## 最终单角色交付
+
+实现：[角色服务](<../services/group_roles.py>)、[角色插件](<../plugins/group_roles.py>)、[角色测试](<../tests/test_group_roles.py>)。list/show精确ID或名称，歧义拒绝。4固定Core specs在freeze前登记并校验sender spec身份，PUT/DELETE只单角色路径、严格200 roleID数组，保留无关角色；原业务节点不扩大。
+
+RoleService从实际CoreResult.session_generation取得数据来源，后续member/apply/写后观察均固定expected_generation，inspect仅失效旧数据，不洗代。预览绑定原source/operation/canonical/user/role/参数摘要/30秒deadline/token；确认成员漂移、来源/参数变更或generation换代拒绝。ProtectedMatcher最终发送再次fresh授权，revoked/timeout/closed不公开数据。未知write只安全读回观察，不重放/回滚；读回符合目标也不改unknown为成功。set明确不提供，没有CAS、原子整表/批量事务；外部并发仍可能改变最终角色。
+
+角色t60稳定审查与分页t59均pass，t61只读绑定最终73测试3.833秒exit0/diff0，7路径前后无变化。此证据替代旧t22不稳定版本，不重复修复。角色提交前完整工作树73项测试4.149秒通过，测试/diff退出0；仅角色暂存快照在D:/.cache隔离导出后70项5.215秒通过，证明不依赖未提交分页文件。角色提交仅3独立源码测试、共享adapter角色登记/sender增量及四文档；分页参数/n预算校验留后续独立提交，工作树实现未改动。
+
+全部阶段依据：认证t33/t9、Core t41/t43/t27、WS t53和目标t49/t28、最终角色t60与分页t59加稳定验证t61，均需队长阶段验收后独立提交。已提交链：认证2864f712fcd37cf6041de5c5e6d62abbc34b6946 → Core db3ac430731a1ab0213fe3748b352fdd4f757437 → WS a5b795718b3b9db1db1d095c1b2be55284ca5b0b → 目标4fe493bb3308a1a953293a8a778008a487ae582d；均普通签名，不改历史/推送。最终两个提交哈希在任务交付回执提供，避免自引用修改。
+
+真实VRChat/QQ/HTTP/WS部署、ping/pong实帧、长期负载及真实角色/分页操作未授权验收。lookup公开策略未应用；可赋角色白名单/操作者远端能力及欢迎限制策略未决定，不用本地超管/显示名猜测替代。旧按ID删除公告仍停用，公告替换语义保留；Pydantic弃用未处理。缓存/回执不是权限或磁盘持久化，分页不能当全群一致快照。
 
 ## 离线证据
 

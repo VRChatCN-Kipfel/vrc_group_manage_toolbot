@@ -119,9 +119,16 @@ def _parse(name, model, response):
 
 
 def build_core(client, authorization=authorize):
+    from .group_roles import role_operations, role_transport
+    role_specs = {spec.key: spec for spec in role_operations()}
     async def send_once(lease, spec, params):
-        name = spec.key.split("__", 1)[1]
-        path, kwargs = _transport(name, params)
+        if spec.key in role_specs:
+            if spec is not role_specs[spec.key]:
+                raise ProtocolError()
+            path, kwargs = role_transport(spec.key, params)
+        else:
+            name = spec.key.split("__", 1)[1]
+            path, kwargs = _transport(name, params)
         return await client.send_once(lease, spec.method, path, **kwargs)
     core = VRCCore(client.auth, send_once, authorization)
     for name, (actions, model, target) in READS.items():
@@ -138,6 +145,8 @@ def build_core(client, authorization=authorize):
             lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
             lambda r, n=name, m=model: _parse(n, m, r), kind="WRITE",
             confirmation_required=action in {"gkick", "gban"}))
+    for spec in role_specs.values():
+        core.register_operation(spec)
     core.freeze_registry()
     return core
 
