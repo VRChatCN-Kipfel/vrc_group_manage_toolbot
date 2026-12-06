@@ -85,6 +85,18 @@ class AuthorizationTests(unittest.TestCase):
         self.assertTrue(self.check("gkick", PrivateEvent(), target_group_id="grp_other")[0])
 
     def test_missing_and_changed_binding_reject(self):
+        import ast
+        tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
+        function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "select_target")
+        namespace = {"resolve_target": self.auth.resolve_target, "authorize": self.auth.authorize}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), "select-target", "exec"), namespace)
+        async def parse():
+            matcher = SimpleNamespace(finish=AsyncMock(side_effect=AssertionError("unexpected rejection")))
+            target, remaining = await namespace["select_target"](self.bot, GroupEvent(), matcher, "gkick", "grp_other usr_test")
+            self.assertEqual((target, remaining), ("grp_other", "usr_test"))
+        asyncio.run(parse())
+        self.query.reset_mock()
+        self.query.side_effect = [self.result(False), self.result(True)]
         self.config.default_vrc_group = None
         self.assertFalse(self.check()[0])
         self.query.assert_not_awaited()

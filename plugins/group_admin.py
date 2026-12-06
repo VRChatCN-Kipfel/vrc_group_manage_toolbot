@@ -1,14 +1,13 @@
 from nonebot import on_command, logger
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, MessageEvent, Message
 from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
 from typing import Optional
 
 from utils import get_vrc_client, ensure_vrc_auth
 from services.api_guard import api_guard
-from services.authorization import authorize
+from services.authorization import authorize, resolve_target
 from services.message_utils import format_success, format_error, send_long_message
-from services.group_config import group_config_store
 
 
 async def require_auth(matcher, client=None):
@@ -27,15 +26,21 @@ async def call_authorized(bot, event, action, group_id, api_call, *args, **kwarg
     return await api_guard.call_with_retry(checked_call, *args, **kwargs)
 
 
-def resolve_group_id(event: GroupMessageEvent) -> Optional[str]:
-    """
-    解析群组 ID
-    - 群聊中：强制使用已绑定的默认群组，忽略任何传入的 grp_xxx 参数
-    """
-    config = group_config_store.get(str(event.group_id))
-    if not config.default_vrc_group:
-        return None
-    return config.default_vrc_group
+async def select_target(bot, event, matcher, action, text):
+    """首个 grp_ 参数选择目标；省略时使用来源群默认值，不作为授权边界。"""
+    head = text.split(maxsplit=1)
+    explicit = head[0] if head and head[0].startswith("grp_") else None
+    remaining = (head[1] if len(head) > 1 else "") if explicit else text
+    try:
+        target = resolve_target(event, explicit)
+    except ValueError as error:
+        await matcher.finish(str(error))
+    if not target:
+        await matcher.finish("请在参数开头指定 grp_ 目标，或设置当前群默认目标")
+    allowed, message = await authorize(bot, event, action, target_group_id=target)
+    if not allowed:
+        await matcher.finish(message)
+    return target, remaining
 
 
 # ── gmembers ──
@@ -44,21 +49,11 @@ gmembers_cmd = on_command("gmembers", priority=5, block=True)
 
 
 @gmembers_cmd.handle()
-async def handle_gmembers(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gmembers(bot: Bot, event: MessageEvent, state: T_State,
                           args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gmembers")
-    if not allowed:
-        await gmembers_cmd.finish(error_msg)
-    
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gmembers_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
+    group_id, text = await select_target(bot, event, gmembers_cmd, "gmembers", args.extract_plain_text().strip())
+    parts = text.split()
+
 
     await require_auth(gmembers_cmd)
 
@@ -67,7 +62,7 @@ async def handle_gmembers(bot: Bot, event: GroupMessageEvent, state: T_State,
     await gmembers_cmd.send("正在查询群成员...")
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gmembers", group_id,
         client.get_group_members,
         group_id,
         n=20,
@@ -104,20 +99,10 @@ ginvite_cmd = on_command("ginvite", priority=5, block=True)
 
 
 @ginvite_cmd.handle()
-async def handle_ginvite(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "ginvite")
-    if not allowed:
-        await ginvite_cmd.finish(error_msg)
+async def handle_ginvite(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, ginvite_cmd, "ginvite", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await ginvite_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await ginvite_cmd.finish(format_error(
@@ -151,21 +136,11 @@ gkick_cmd = on_command("gkick", priority=5, block=True)
 
 
 @gkick_cmd.handle()
-async def handle_gkick_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gkick_pre(bot: Bot, event: MessageEvent, state: T_State,
                            args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gkick")
-    if not allowed:
-        await gkick_cmd.finish(error_msg)
+    group_id, text = await select_target(bot, event, gkick_cmd, "gkick", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gkick_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await gkick_cmd.finish(format_error(
@@ -175,10 +150,11 @@ async def handle_gkick_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
 
     state["group_id"] = group_id
     state["user_id"] = parts[0]
+    await gkick_cmd.send(f"目标 VRChat 群：{group_id}")
 
 
-@gkick_cmd.got("confirm", prompt="⚠️ 确认将此用户踢出群组？回复 'yes' 确认，其他任意键取消")
-async def handle_gkick_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
+@gkick_cmd.got("confirm", prompt="⚠️ 确认将此用户踢出选定群组？回复 'yes' 确认，其他任意键取消")
+async def handle_gkick_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                 confirm: str = ArgPlainText()):
     if confirm.strip().lower() != "yes":
         await gkick_cmd.finish("操作已取消")
@@ -209,21 +185,11 @@ gban_cmd = on_command("gban", priority=5, block=True)
 
 
 @gban_cmd.handle()
-async def handle_gban_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gban_pre(bot: Bot, event: MessageEvent, state: T_State,
                           args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gban")
-    if not allowed:
-        await gban_cmd.finish(error_msg)
+    group_id, text = await select_target(bot, event, gban_cmd, "gban", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gban_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await gban_cmd.finish(format_error(
@@ -233,10 +199,11 @@ async def handle_gban_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
 
     state["group_id"] = group_id
     state["user_id"] = parts[0]
+    await gban_cmd.send(f"目标 VRChat 群：{group_id}")
 
 
-@gban_cmd.got("confirm", prompt="⚠️ 确认封禁此用户？回复 'yes' 确认，其他任意键取消")
-async def handle_gban_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
+@gban_cmd.got("confirm", prompt="⚠️ 确认在选定群组封禁此用户？回复 'yes' 确认，其他任意键取消")
+async def handle_gban_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                confirm: str = ArgPlainText()):
     if confirm.strip().lower() != "yes":
         await gban_cmd.finish("操作已取消")
@@ -267,20 +234,10 @@ gunban_cmd = on_command("gunban", priority=5, block=True)
 
 
 @gunban_cmd.handle()
-async def handle_gunban(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gunban")
-    if not allowed:
-        await gunban_cmd.finish(error_msg)
+async def handle_gunban(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, gunban_cmd, "gunban", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gunban_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await gunban_cmd.finish(format_error(
@@ -314,20 +271,10 @@ grole_cmd = on_command("grole", priority=5, block=True)
 
 
 @grole_cmd.handle()
-async def handle_grole(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "grole")
-    if not allowed:
-        await grole_cmd.finish(error_msg)
+async def handle_grole(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, grole_cmd, "grole", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await grole_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 2:
         await grole_cmd.finish(format_error(
@@ -342,7 +289,7 @@ async def handle_grole(bot: Bot, event: GroupMessageEvent, args: Message = Comma
 
     client = get_vrc_client()
 
-    success, roles, error = await api_guard.call_with_retry(
+    success, roles, error = await call_authorized(bot, event, "grole", group_id,
         client.get_group_roles,
         group_id,
         _endpoint="get_group_roles",
@@ -384,26 +331,16 @@ grequests_cmd = on_command("grequests", priority=5, block=True)
 
 
 @grequests_cmd.handle()
-async def handle_grequests(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "grequests")
-    if not allowed:
-        await grequests_cmd.finish(error_msg)
+async def handle_grequests(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, grequests_cmd, "grequests", args.extract_plain_text().strip())
 
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await grequests_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
 
     await grequests_cmd.send("正在查询入群申请...")
 
     await require_auth(grequests_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "grequests", group_id,
         client.get_group_join_requests,
         group_id,
         _endpoint="get_join_requests",
@@ -433,20 +370,10 @@ gaccept_cmd = on_command("gaccept", priority=5, block=True)
 
 
 @gaccept_cmd.handle()
-async def handle_gaccept(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gaccept")
-    if not allowed:
-        await gaccept_cmd.finish(error_msg)
+async def handle_gaccept(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, gaccept_cmd, "gaccept", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gaccept_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await gaccept_cmd.finish(format_error(
@@ -481,20 +408,10 @@ greject_cmd = on_command("greject", priority=5, block=True)
 
 
 @greject_cmd.handle()
-async def handle_greject(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "greject")
-    if not allowed:
-        await greject_cmd.finish(error_msg)
+async def handle_greject(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, greject_cmd, "greject", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await greject_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await greject_cmd.finish(format_error(
@@ -529,23 +446,11 @@ gannounce_cmd = on_command("gannounce", priority=5, block=True)
 
 
 @gannounce_cmd.handle()
-async def handle_gannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
                                args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gannounce")
-    if not allowed:
-        await gannounce_cmd.finish(error_msg)
-
-    text = args.extract_plain_text().strip()
+    group_id, text = await select_target(bot, event, gannounce_cmd, "gannounce", args.extract_plain_text().strip())
     lines = text.split("\n", 1)
 
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gannounce_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
 
     title = lines[0].strip()
     content = lines[1].strip() if len(lines) > 1 else ""
@@ -556,11 +461,11 @@ async def handle_gannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_Stat
     state["group_id"] = group_id
     state["title"] = title
     state["content"] = content
-    await gannounce_cmd.send(f"⚠️ 确认发布此公告？\n标题: {title}\n内容: {content}\n\n回复 'yes' 确认，其他任意键取消")
+    await gannounce_cmd.send(f"⚠️ 确认发布此公告？\n目标群: {group_id}\n标题: {title}\n内容: {content}\n\n回复 'yes' 确认，其他任意键取消")
 
 
 @gannounce_cmd.got("confirm")
-async def handle_gannounce_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                    confirm: str = ArgPlainText()):
     if confirm.strip().lower() != "yes":
         await gannounce_cmd.finish("操作已取消")
@@ -592,21 +497,11 @@ gdelannounce_cmd = on_command("gdelannounce", priority=5, block=True)
 
 
 @gdelannounce_cmd.handle()
-async def handle_gdelannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gdelannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
                                   args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gdelannounce")
-    if not allowed:
-        await gdelannounce_cmd.finish(error_msg)
+    group_id, text = await select_target(bot, event, gdelannounce_cmd, "gdelannounce", args.extract_plain_text().strip())
+    parts = text.split()
 
-    parts = args.extract_plain_text().strip().split()
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gdelannounce_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
     
     if len(parts) < 1:
         await gdelannounce_cmd.finish(format_error(
@@ -616,11 +511,12 @@ async def handle_gdelannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_S
 
     state["group_id"] = group_id
     state["announcement_id"] = parts[0]
+    await gdelannounce_cmd.send(f"目标 VRChat 群：{group_id}")
 
 
 @gdelannounce_cmd.got("confirm",
                       prompt="⚠️ 确认删除此公告？回复 'yes' 确认，其他任意键取消")
-async def handle_gdelannounce_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
+async def handle_gdelannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                       confirm: str = ArgPlainText()):
     if confirm.strip().lower() != "yes":
         await gdelannounce_cmd.finish("操作已取消")
@@ -651,26 +547,16 @@ gaudit_cmd = on_command("gaudit", priority=5, block=True)
 
 
 @gaudit_cmd.handle()
-async def handle_gaudit(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
-    # 检查权限
-    allowed, error_msg = await authorize(bot, event, "gaudit")
-    if not allowed:
-        await gaudit_cmd.finish(error_msg)
+async def handle_gaudit(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_id, text = await select_target(bot, event, gaudit_cmd, "gaudit", args.extract_plain_text().strip())
 
-    group_id = resolve_group_id(event)
-    
-    if not group_id:
-        await gaudit_cmd.finish(format_error(
-            "当前群聊尚未绑定 VRChat 群组",
-            "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-        ))
 
     await gaudit_cmd.send("正在查询审核日志...")
 
     await require_auth(gaudit_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gaudit", group_id,
         client.get_group_audit_logs,
         group_id,
         n=50,

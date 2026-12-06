@@ -12,7 +12,7 @@ from nonebot.params import CommandArg
 from utils import get_vrc_client, check_vrc_auth
 from services.api_guard import api_guard
 from services.message_utils import format_error, send_long_message
-from services.authorization import authorize
+from services.authorization import authorize, resolve_target
 
 
 # 创建命令处理器
@@ -24,31 +24,18 @@ user_location = on_command("whereis", priority=5)
 
 @group_instances.handle()
 async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    """
-    查询群组的活跃实例
-    - 群聊中：显示当前群绑定的 VRChat 群组的实例
-    - 私聊中：仅超管可用，需要指定 grp_xxx
-    """
-    allowed, error_msg = await authorize(bot, event, "instances")
+    """查询显式目标或默认群；授权范围由 OBLP 上下文节点决定。"""
+    text = args.extract_plain_text().strip()
+    try:
+        group_id = resolve_target(event, text or None)
+    except ValueError as error:
+        await group_instances.finish(str(error))
+    if not group_id:
+        await group_instances.finish("用法：#instances <grp_目标>；群聊可省略以使用默认目标")
+    allowed, error_msg = await authorize(bot, event, "instances", target_group_id=group_id)
     if not allowed:
         await group_instances.finish(error_msg)
-    if isinstance(event, PrivateMessageEvent):
-        # 私聊中需要指定群组 ID
-        group_id = args.extract_plain_text().strip()
-        if not group_id or not group_id.startswith("grp_"):
-            await group_instances.finish("私聊中用法: #instances <grp_xxx>")
-    else:
-        # 群聊中使用已绑定的群组
-        from services.group_config import group_config_store
-        config = group_config_store.get(str(event.group_id))
-        group_id = config.default_vrc_group
-        
-        if not group_id:
-            await group_instances.finish(format_error(
-                "当前群聊尚未绑定 VRChat 群组",
-                "请联系超级管理员使用 #bindgroup <grp_xxx> 进行绑定"
-            ))
-    
+
     msg = ""
     client = get_vrc_client()
     err = check_vrc_auth(client)
