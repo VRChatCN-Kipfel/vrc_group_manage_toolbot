@@ -88,18 +88,20 @@ def resolve_target(event, explicit: Optional[str] = None) -> Optional[str]:
 class VRCContextProvider:
     """来源群由 OBLP 提供；此处只提供本次目标及业务身份事实。"""
 
-    context_keys = {"vrc_account_bound", "vrc_group_id"}
+    context_keys = {"vrc_account_bound", "vrc_group_id", "target_qq_group_id"}
 
     async def __call__(self, bot, event, current_ctx):
         binding = _binding(event.user_id)
         result = {"vrc_account_bound": "true" if binding and binding.confirmed else "false"}
         selected = _target_context.get()
         if selected is not None:
-            checked_bot, checked_event, target = selected
+            checked_bot, checked_event, target, target_qq = selected
             if checked_bot is not bot or checked_event is not event:
                 raise ValueError("target context belongs to another request")
             if target is not None:
                 result["vrc_group_id"] = target
+            if target_qq is not None:
+                result["target_qq_group_id"] = target_qq
         return result
 
 
@@ -107,7 +109,8 @@ register_context_provider(VRCContextProvider())
 
 
 async def authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
-                    expected_group_id: Optional[str] = None) -> tuple[bool, str]:
+                    expected_group_id: Optional[str] = None,
+                    target_qq_group_id: Optional[str] = None) -> tuple[bool, str]:
     """目标先解析，再交给 OBLP；不按本地名单或默认绑定裁决跨群授权。
 
     expected_group_id 保留旧调用参数兼容，含义是固定执行目标，不是当前绑定限制。
@@ -131,7 +134,9 @@ async def authorize(bot, event, action_name: str, *, target_group_id: Optional[s
         target = resolve_target(event, explicit) if action.bound_group or explicit is not None else None
         if action.bound_group and target is None:
             return False, "❌ 请指定 VRChat 群组，或配置默认目标"
-        token = _target_context.set((bot, event, target))
+        if target_qq_group_id is not None and (not isinstance(target_qq_group_id, str) or not target_qq_group_id.isdecimal()):
+            return False, "❌ 目标 QQ 群号格式无效"
+        token = _target_context.set((bot, event, target, target_qq_group_id))
         binding = _binding(event.user_id)
         binding_snapshot = (getattr(binding, "vrc_user_id", None), bool(binding and binding.confirmed))
         if group:

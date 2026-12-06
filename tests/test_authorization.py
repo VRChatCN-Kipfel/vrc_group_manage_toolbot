@@ -166,6 +166,9 @@ class AuthorizationTests(unittest.TestCase):
             self.query.side_effect = checked
             self.assertTrue((await self.auth.authorize(self.bot, event, "gkick", target_group_id="grp_other"))[0])
             self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other"}] * 2)
+            seen.clear()
+            self.assertTrue((await self.auth.authorize(self.bot, event, "bindgroup_manage", target_group_id="grp_other", target_qq_group_id="987654"))[0])
+            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other", "target_qq_group_id": "987654"}] * 2)
             self.assertIsNone(self.auth._target_context.get())
             self.auth._binding = lambda user_id: None
             self.assertEqual(await self.providers[0](self.bot, PrivateEvent(), None), {"vrc_account_bound": "false"})

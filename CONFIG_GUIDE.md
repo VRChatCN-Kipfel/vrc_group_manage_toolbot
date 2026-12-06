@@ -6,7 +6,7 @@
 
 - `#bot` 管理当前 QQ 群的业务开关、状态和默认开关重置。
 - `/lp` 管理用户、权限组、继承、上下文、临时授权和限制策略。
-- 群聊的 VRChat 操作对象仍固定为当前 QQ 群绑定的目标，不从命令正文接受其它目标群。
+- 先解析显式 VRChat 目标，再检查运行时授权；省略目标时使用来源 QQ 群的默认绑定，默认绑定不是隔离边界。
 - QQ 角色及绑定是上下文事实，不自动授予业务权限。
 - 官方后端健康与连接要求见 [OBLP 安装指南](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/安装与配置)。本项目依赖 OBLP `>=0.2.3,<0.3`，仅设置 SUPERUSERS 不足以授予 vrc.*。
 
@@ -33,7 +33,7 @@
 
 ## 业务配置命令
 
-`#bot` 仅群聊可用，要求配置超级管理员身份 **且** `vrc.config.manage`，不存在绕过节点的超管路径。
+`#bot` 管理来源群的功能配置，要求 `vrc.config.manage`。不再额外要求本地 SUPERUSERS 身份，授权可由用户或权限组运行时委托。
 
 ```text
 #bot status
@@ -75,7 +75,7 @@
 
 | 操作族 | 主要节点 |
 |---|---|
-| 认证（仅私聊，另需配置超管） | vrc.auth.login / verify / inspect |
+| 认证（仅私聊保护凭据传输） | vrc.auth.login / verify / inspect |
 | 查询 | vrc.instances.read、vrc.users.locate、vrc.users.binding.read |
 | 用户绑定 | vrc.binding.create / confirm / remove / force |
 | 群绑定 | vrc.group.binding.read / manage |
@@ -83,15 +83,15 @@
 | 申请与公告 | vrc.group.requests.read / accept / reject、announcements.create / delete、audit.read |
 | 欢迎与配置 | vrc.welcome.read / manage、vrc.config.manage |
 
-表中斜杠表示共享前缀的独立节点，不是实际节点字符串。认证、强制绑定、群绑定修改及配置管理保留配置超管硬约束，并且仍需节点授权。
+表中斜杠表示共享前缀的独立节点，不是实际节点字符串。认证、强制绑定、默认群映射及配置管理均由对应节点授权，不再设置本地超管身份门槛。
 
-OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。本项目提供 `vrc_account_bound=true|false` 和有绑定时的 `vrc_group_id`。节点可限制绑定或目标群，不接受消息正文伪造这些事实。私聊查询使用管理员全局节点；目前不支持以消息提供的目标群覆盖可信群上下文。
+OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。group_id 始终是来源 QQ 群。本项目提供 vrc_account_bound、本次已解析的 vrc_group_id；默认映射管理另提供 target_qq_group_id，表示准备读取或修改哪个 QQ 群的默认映射。目标参数不是身份声明，需经解析后由后端授权。来源群和目标群分开，不覆盖 OBLP 保留键。
 
 ```text
 /lp user 123456 permission set vrc.group.kick true group_id=987654 vrc_account_bound=true
 ```
 
-每次确认执行前重新查询节点并核对目标群。改绑或撤权后，旧确认不继续执行。
+每次确认及执行前重新检查固定目标的节点。等待期间来源群默认映射改变，不会偷偷更换既已选定的目标；撤权后拒绝执行。
 
 ## 自动欢迎策略与待决策项
 
@@ -102,3 +102,27 @@ OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。本�
 ## 测试与上线界限
 
 见 [测试说明](TESTING.md)。离线测试替代授权后端和网络，不能证明真实服务可用。升级到当前代码后，必须先在隔离部署完成权限授予与确认，禁止直接将旧数字策略当作自动迁移成功。回滚应恢复同一版本配套代码和私有数据备份；当前没有自动回滚官方写入的功能。
+
+## 跨群操作与 settemp
+
+群管理命令统一支持首个目标参数；群聊可省略，私聊应明确指定。每次操作一个目标，但同一个人可以获准管理多个目标，不需要复制本地角色名单。
+
+```text
+#gkick grp_alpha usr_target
+#gkick grp_beta usr_target
+#gmembers grp_alpha 2
+#instances grp_beta
+#bindgroup grp_alpha 987654
+#bindgroup unbind 987654
+```
+
+将演示标识替换为真实对象。多行公告使用 `#gannounce grp_alpha 标题`，下一行填写正文；确认提示显示固定目标。
+
+```text
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_alpha
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_beta
+/lp check 123456 vrc.group.kick vrc_group_id=grp_alpha
+/lp user 123456 permission unsettemp vrc.group.kick vrc_group_id=grp_alpha
+```
+
+不带 group_id 的这些授权不限制来源 QQ 群；希望只从某个来源群使用时，再加 group_id=987654。临时授权与到期全部由官方 LuckPerms 处理，本项目没有临权计时器。默认映射管理可另限定 target_qq_group_id=987654 及 vrc_group_id；未限定目标维度的允许项将按官方规则允许更广范围，这是使用者明确的策略选择。
