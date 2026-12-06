@@ -17,6 +17,16 @@ async def require_auth(matcher, client=None):
         await matcher.finish("⚠️ 尚未登录 VRChat API\n请先使用 #vrclLogin 或 #vrclLogin cookie=xxx")
 
 
+async def call_authorized(bot, event, action, group_id, api_call, *args, **kwargs):
+    """限速等待和每次重试之后，紧邻远端调用重新授权。"""
+    async def checked_call(*call_args, **call_kwargs):
+        allowed, error_msg = await authorize(bot, event, action, expected_group_id=group_id)
+        if not allowed:
+            raise PermissionError(error_msg)
+        return await api_call(*call_args, **call_kwargs)
+    return await api_guard.call_with_retry(checked_call, *args, **kwargs)
+
+
 def resolve_group_id(event: GroupMessageEvent) -> Optional[str]:
     """
     解析群组 ID
@@ -122,7 +132,7 @@ async def handle_ginvite(bot: Bot, event: GroupMessageEvent, args: Message = Com
     await ginvite_cmd.send(f"正在邀请 {user_id} 加入群组...")
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "ginvite", group_id,
         client.invite_user_to_group,
         group_id,
         user_id,
@@ -180,7 +190,7 @@ async def handle_gkick_confirm(bot: Bot, event: GroupMessageEvent, state: T_Stat
     await require_auth(gkick_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gkick", state["group_id"],
         client.kick_user_from_group,
         state["group_id"],
         state["user_id"],
@@ -238,7 +248,7 @@ async def handle_gban_confirm(bot: Bot, event: GroupMessageEvent, state: T_State
     await require_auth(gban_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gban", state["group_id"],
         client.ban_user_from_group,
         state["group_id"],
         state["user_id"],
@@ -285,7 +295,7 @@ async def handle_gunban(bot: Bot, event: GroupMessageEvent, args: Message = Comm
     await gunban_cmd.send(f"正在解封 {user_id}...")
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gunban", group_id,
         client.unban_user_from_group,
         group_id,
         user_id,
@@ -352,7 +362,7 @@ async def handle_grole(bot: Bot, event: GroupMessageEvent, args: Message = Comma
         role_list = "\n".join(f"  • {r.name} ({r.id})" for r in roles)
         await grole_cmd.finish(f"未找到角色 '{role_name}'\n可用角色:\n{role_list}")
 
-    score, data, error = await api_guard.call_with_retry(
+    score, data, error = await call_authorized(bot, event, "grole", group_id,
         client.update_member_role,
         group_id,
         user_id,
@@ -451,7 +461,7 @@ async def handle_gaccept(bot: Bot, event: GroupMessageEvent, args: Message = Com
     await gaccept_cmd.send(f"正在批准 {user_id} 的入群申请...")
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gaccept", group_id,
         client.respond_join_request,
         group_id,
         user_id,
@@ -499,7 +509,7 @@ async def handle_greject(bot: Bot, event: GroupMessageEvent, args: Message = Com
     await greject_cmd.send(f"正在拒绝 {user_id} 的入群申请...")
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "greject", group_id,
         client.respond_join_request,
         group_id,
         user_id,
@@ -562,7 +572,7 @@ async def handle_gannounce_confirm(bot: Bot, event: GroupMessageEvent, state: T_
     await require_auth(gannounce_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gannounce", state["group_id"],
         client.create_group_announcement,
         state["group_id"],
         state["title"],
@@ -622,7 +632,7 @@ async def handle_gdelannounce_confirm(bot: Bot, event: GroupMessageEvent, state:
     await require_auth(gdelannounce_cmd)
 
     client = get_vrc_client()
-    success, data, error = await api_guard.call_with_retry(
+    success, data, error = await call_authorized(bot, event, "gdelannounce", state["group_id"],
         client.delete_group_announcement,
         state["group_id"],
         state["announcement_id"],

@@ -123,6 +123,7 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
             if action.category == "binding" and not config.allow_user_bind:
                 return False, "❌ 此群已关闭用户绑定"
             target = config.default_vrc_group
+            snapshot = (target, config.is_command_enabled(key), config.admin_ops_enabled, config.allow_user_bind)
             if action.bound_group and not target:
                 return False, "❌ 当前群尚未绑定 VRChat 群组"
             if expected_group_id is not None and target != expected_group_id:
@@ -141,6 +142,11 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
             return False, "❌ 权限服务暂不可用，操作未执行"
         if not allowed.allowed:
             return False, f"❌ 缺少权限节点：{action.node}"
+        if group:
+            current = _group_config(event.group_id)
+            now = (current.default_vrc_group, current.is_command_enabled(key), current.admin_ops_enabled, current.allow_user_bind)
+            if now != snapshot:
+                return False, "❌ 检查期间业务配置已变化，请重新操作"
         return True, ""
     except Exception:
         # 存储/上下文异常不回退到等级、默认策略或超级用户直接放行。

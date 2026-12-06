@@ -184,8 +184,12 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
 
         await vrc_login.send("正在验证 Cookie...")
         client = get_vrc_client()
+        async def recheck_login():
+            allowed, error_msg = await authorize(bot, event, "vrclLogin")
+            if not allowed:
+                raise PermissionError(error_msg)
         try:
-            user = await client.login_with_cookie(cookie)
+            user = await client.login_with_cookie(cookie, before_commit=recheck_login)
         except Exception:
             logger.warning("候选 Cookie 验证失败，原会话未替换")
             await vrc_login.finish("Cookie 验证未完成，原登录会话保留。")

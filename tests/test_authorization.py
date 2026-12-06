@@ -137,6 +137,11 @@ class AuthorizationTests(unittest.TestCase):
         self.assertTrue(self.check()[0])
         self.assertFalse(self.check()[0])
         self.assertEqual(self.query.await_count, 4)
+        async def changed_during_check(*args):
+            self.config.default_vrc_group = "grp_changed"
+            return self.result(True)
+        self.query.side_effect = changed_during_check
+        self.assertFalse(self.check(expected_group_id="grp_test")[0])
 
     def test_context_provider_uses_trusted_business_state(self):
         contexts = asyncio.run(self.providers[0](self.bot, GroupEvent(), None))
@@ -196,6 +201,12 @@ class CookieSessionTests(unittest.TestCase):
             self.assertIs(shared.client, old)
             self.assertEqual(shared.config.auth_cookie, "test-original")
             save_failure[0] = False
+            async def revoked():
+                raise PermissionError("test revoked")
+            with self.assertRaises(PermissionError):
+                await namespace["login_with_cookie"](shared, "test-candidate", before_commit=revoked)
+            self.assertIs(shared.client, old)
+            candidates[-1].close.assert_awaited_once()
             user = await namespace["login_with_cookie"](shared, "test-candidate")
             self.assertEqual(user.id, "test-user")
             self.assertEqual(shared.config.auth_cookie, "test-candidate")

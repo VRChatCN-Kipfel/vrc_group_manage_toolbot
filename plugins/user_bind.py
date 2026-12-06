@@ -194,12 +194,18 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     bio_upper = user_bio.upper()
     code_upper = (pending.verify_code or "").upper()
 
-    if expected_marker.upper() not in bio_upper and code_upper not in bio_upper:
+    if not code_upper or (expected_marker.upper() not in bio_upper and code_upper not in bio_upper):
         await confirm_cmd.finish(format_error(
             "Bio 验证失败，未找到验证码",
             f"请确保 Bio 中包含 [VRCBOT:{pending.verify_code}]，然后重新 /confirm",
         ))
 
+    allowed, error_msg = await authorize(bot, event, "confirm")
+    if not allowed:
+        await confirm_cmd.finish(error_msg)
+    current = user_binding_store.get_by_qq(qq_id)
+    if current is not pending or pending.confirmed or time.time() > (pending.verify_code_expires or 0):
+        await confirm_cmd.finish("待确认绑定已变化或过期，请重新发起绑定")
     pending.confirmed = True
     pending.verify_code = None
     pending.verify_code_expires = None

@@ -38,7 +38,7 @@ class VRCClient:
         self._pending_2fa_cookies: dict[str, str] = {}
         self._session_lock = asyncio.Lock()
 
-    async def login_with_cookie(self, cookie: str):
+    async def login_with_cookie(self, cookie: str, *, before_commit=None):
         """验证独立候选会话；验证及持久化成功前不修改共享客户端。"""
         if not cookie or cookie != cookie.strip():
             return None
@@ -50,6 +50,8 @@ class VRCClient:
             if user is None:
                 return None
             async with self._session_lock:
+                if before_commit is not None:
+                    await before_commit()
                 # 候选 Cookie 非空，不会读旧磁盘 Cookie。保存失败也不切换。
                 candidate._cookie_file = self._cookie_file
                 candidate._save_cookie()

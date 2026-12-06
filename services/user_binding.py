@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from typing import Optional
 
@@ -29,18 +30,22 @@ class UserBindingStore:
         if self._file.exists():
             try:
                 data = json.loads(self._file.read_text(encoding="utf-8"))
-                self._bindings = {
-                    k: BindingRecord(**v) for k, v in data.items()
-                }
+                records = {k: BindingRecord(**v) for k, v in data.items()}
+                if any(key != record.qq_id for key, record in records.items()):
+                    raise ValueError("binding key and subject mismatch")
+                self._bindings = records
             except Exception as error:
                 raise RuntimeError("账号绑定读取失败，禁止清空身份状态") from error
 
     def _save(self):
         self._file.parent.mkdir(parents=True, exist_ok=True)
         data = {k: v.model_dump() for k, v in self._bindings.items()}
-        self._file.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        temporary = self._file.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, self._file)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def get_by_qq(self, qq_id: str) -> Optional[BindingRecord]:
         return self._bindings.get(str(qq_id))
