@@ -6,6 +6,7 @@ VRChat API 客户端
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from datetime import datetime
@@ -35,12 +36,47 @@ class VRCClient:
         self._authenticated = False
         self._cookie_file = Path("data/auth_cookie.txt")
         self._pending_2fa_cookies: dict[str, str] = {}
+        self._session_lock = asyncio.Lock()
+
+    async def login_with_cookie(self, cookie: str):
+        """验证独立候选会话；验证及持久化成功前不修改共享客户端。"""
+        if not cookie or cookie != cookie.strip():
+            return None
+        candidate_config = self.config.model_copy(deep=True)
+        candidate_config.auth_cookie = cookie
+        candidate = VRCClient(candidate_config)
+        try:
+            user = await candidate.get_current_user()
+            if user is None:
+                return None
+            async with self._session_lock:
+                # 候选 Cookie 非空，不会读旧磁盘 Cookie。保存失败也不切换。
+                candidate._cookie_file = self._cookie_file
+                candidate._save_cookie()
+                old_client = self.client
+                self.config.auth_cookie = cookie
+                self.client = candidate.client
+                candidate.client = None
+                self._authenticated = True
+                if old_client is not None:
+                    try:
+                        await old_client.aclose()
+                    except Exception:
+                        logger.warning("旧认证客户端关闭失败；新会话已生效")
+            return user
+        finally:
+            await candidate.close()
     
     def _save_cookie(self):
         if self.config.auth_cookie:
             self._cookie_file.parent.mkdir(parents=True, exist_ok=True)
-            self._cookie_file.write_text(self.config.auth_cookie)
-            logger.debug(f"Auth cookie saved to {self._cookie_file}")
+            temporary = self._cookie_file.with_suffix(".txt.tmp")
+            try:
+                temporary.write_text(self.config.auth_cookie, encoding="utf-8")
+                os.replace(temporary, self._cookie_file)
+            finally:
+                temporary.unlink(missing_ok=True)
+            logger.debug("Auth cookie persisted")
     
     def _load_cookie(self):
         if not self.config.auth_cookie and self._cookie_file.exists():
@@ -95,7 +131,7 @@ class VRCClient:
             if not user or not pwd:
                 return False
             client = await self._get_client()
-            logger.info(f"Submitting 2FA code: {tfa_code}")
+            logger.info("Submitting 2FA verification")
             # 构建请求参数：BasicAuth + twoFactorAuth cookie
             kwargs = {"json": {"code": tfa_code}}
             cookie_key = str(user_id) if user_id else "_default"
@@ -118,12 +154,12 @@ class VRCClient:
                 )
                 logger.info(f"2FA verify retry status: {tfa_response.status_code}")
             if tfa_response.status_code != 200:
-                logger.error(f"2FA verify non-200: {tfa_response.text[:200]}")
+                logger.error(f"2FA verify non-200 status: {tfa_response.status_code}")
                 return False
             self._pending_2fa_cookies.pop(cookie_key, None)
             twofa_cookie = tfa_response.cookies.get("twoFactorAuth")
             if not twofa_cookie:
-                logger.error(f"No twoFactorAuth, cookies: {dict(tfa_response.cookies)}")
+                logger.error("No twoFactorAuth cookie in verification response")
                 return False
             logger.info(f"2FA verify passed, getting final auth cookie...")
             final_client = httpx.AsyncClient(
@@ -149,14 +185,14 @@ class VRCClient:
                         self._save_cookie()
                         return True
                     else:
-                        logger.error(f"No auth cookie: {dict(final_response.cookies)}")
+                        logger.error("No auth cookie in final response")
                 else:
                     logger.error(f"Final auth failed: {final_response.status_code}")
             finally:
                 await final_client.aclose()
             return False
         except Exception as e:
-            logger.error(f"2FA exception: {e}")
+            logger.error("2FA verification exception")
             return False
 
     async def login(self, username: Optional[str] = None, password: Optional[str] = None, user_id: str = None):
@@ -225,7 +261,7 @@ class VRCClient:
             return False
             
         except Exception as e:
-            logger.error(f"VRChat API 登录异常: {e}")
+            logger.error("VRChat API 登录异常")
             return False
     
     async def get_current_user(self) -> Optional[User]:

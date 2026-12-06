@@ -145,5 +145,65 @@ class AuthorizationTests(unittest.TestCase):
         contexts = asyncio.run(self.providers[0](self.bot, PrivateEvent(), None))
         self.assertEqual(contexts, {"vrc_account_bound": "false"})
 
+class CookieSessionTests(unittest.TestCase):
+    def test_candidate_failure_and_success_preserve_transition_boundary(self):
+        import ast
+        import copy
+
+        source = ast.parse((ROOT / "utils/VRC/vrc_client.py").read_text(encoding="utf-8"))
+        method = next(n for c in source.body if isinstance(c, ast.ClassDef) for n in c.body
+                      if isinstance(n, ast.AsyncFunctionDef) and n.name == "login_with_cookie")
+        candidates = []
+        outcome = [None]
+        save_failure = [False]
+        class Config(SimpleNamespace):
+            def model_copy(self, deep=False):
+                return copy.deepcopy(self)
+        class Candidate:
+            def __init__(self, config):
+                self.config = config
+                self.client = SimpleNamespace(aclose=AsyncMock())
+                self.close = AsyncMock()
+                candidates.append(self)
+            def _save_cookie(self):
+                if save_failure[0]:
+                    raise OSError("test persistence failure")
+            async def get_current_user(self):
+                if isinstance(outcome[0], Exception):
+                    raise outcome[0]
+                return outcome[0]
+        namespace = {"VRCClient": Candidate, "logger": SimpleNamespace(warning=lambda msg: None)}
+        exec(compile(ast.Module(body=[method], type_ignores=[]), "candidate-method", "exec"), namespace)
+        old = SimpleNamespace(aclose=AsyncMock())
+        shared = SimpleNamespace(config=Config(auth_cookie="test-original"), client=old,
+                                 _authenticated=True, _session_lock=asyncio.Lock(),
+                                 _cookie_file=Path("unused-test-path"))
+        async def scenario():
+            for result in (None, RuntimeError("test failure")):
+                outcome[0] = result
+                if isinstance(result, Exception):
+                    with self.assertRaises(RuntimeError):
+                        await namespace["login_with_cookie"](shared, "test-candidate")
+                else:
+                    self.assertIsNone(await namespace["login_with_cookie"](shared, "test-candidate"))
+                self.assertIs(shared.client, old)
+                self.assertEqual(shared.config.auth_cookie, "test-original")
+                candidates[-1].close.assert_awaited_once()
+            outcome[0] = SimpleNamespace(id="test-user")
+            save_failure[0] = True
+            with self.assertRaises(OSError):
+                await namespace["login_with_cookie"](shared, "test-candidate")
+            self.assertIs(shared.client, old)
+            self.assertEqual(shared.config.auth_cookie, "test-original")
+            save_failure[0] = False
+            user = await namespace["login_with_cookie"](shared, "test-candidate")
+            self.assertEqual(user.id, "test-user")
+            self.assertEqual(shared.config.auth_cookie, "test-candidate")
+            self.assertIsNot(shared.client, old)
+            self.assertIsNone(candidates[-1].client)
+            old.aclose.assert_awaited_once()
+        asyncio.run(scenario())
+
+
 if __name__ == "__main__":
     unittest.main()

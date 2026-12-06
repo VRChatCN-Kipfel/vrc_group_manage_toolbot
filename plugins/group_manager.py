@@ -183,27 +183,17 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
             cookie = cookie[5:]
 
         await vrc_login.send("正在验证 Cookie...")
-        user = None
         client = get_vrc_client()
         try:
-            client.config.auth_cookie = cookie
-            client.client = None
-            client._authenticated = False
-            logger.info(f"Trying cookie login, cookie len={len(cookie)}")
-            user = await client.get_current_user()
-        except Exception as e:
-            logger.error(f"Cookie 验证异常: {e}")
-            client.config.auth_cookie = None
-            client.client = None
-
+            user = await client.login_with_cookie(cookie)
+        except Exception:
+            logger.warning("候选 Cookie 验证失败，原会话未替换")
+            await vrc_login.finish("Cookie 验证未完成，原登录会话保留。")
+            return
         if user:
-            client._authenticated = True
-            client._save_cookie()
             await vrc_login.finish(f"登录成功！欢迎, {user.displayName}")
         else:
-            client.config.auth_cookie = None
-            client.client = None
-            await vrc_login.finish("Cookie 无效或已过期（请确认复制的是 'auth' 这一行的 Value 值）")
+            await vrc_login.finish("Cookie 无效或已过期，原登录会话保留。")
         return
 
     # 正常登录
@@ -213,8 +203,8 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
         client = get_vrc_client()
         result = await client.login(user_id=str(event.user_id))
     except Exception as e:
-        logger.error(f"VRChat 登录异常: {e}")
-        await vrc_login.finish(f"登录失败: {str(e)}")
+        logger.error("VRChat 登录异常")
+        await vrc_login.finish("登录未完成，请检查服务状态。")
         return
 
     if result == "need_2fa":
@@ -253,9 +243,9 @@ async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandA
         client = get_vrc_client()
         result = await client.verify_2fa(code, user_id=str(event.user_id))
     except Exception as e:
-        logger.error(f"VRChat 两步验证异常: {e}")
+        logger.error("VRChat 两步验证异常")
         _pending_2fa_users.discard(user_key)
-        await vrc_2fa.finish(f"验证失败: {str(e)}")
+        await vrc_2fa.finish("验证未完成，请重新发起登录。")
         return
 
     _pending_2fa_users.discard(user_key)
