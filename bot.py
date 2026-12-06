@@ -9,6 +9,20 @@ driver = nonebot.get_driver()
 driver.register_adapter(Adapter)
 
 
+_vrc_ws = None
+
+
+@driver.on_startup
+async def _start_vrc_ws():
+    global _vrc_ws
+    from services.vrc_adapter import get_vrc_core
+    from utils.VRC.vrc_ws import VRCWebSocket
+
+    if _vrc_ws is None:
+        _vrc_ws = VRCWebSocket(get_vrc_core())
+    _vrc_ws.start()  # 独立任务，不等待握手，不发送业务通知。
+
+
 # NoneBot 关闭钩子逆序执行：先注册客户端清理，让插件先停止调度。
 @driver.on_shutdown
 async def _shutdown():
@@ -17,7 +31,11 @@ async def _shutdown():
     from services.vrc_adapter import close_vrc_core
 
     try:
-        await close_vrc_core()
+        try:
+            if _vrc_ws is not None:
+                await _vrc_ws.close()
+        finally:
+            await close_vrc_core()
     finally:
         await get_vrc_client().close()
 

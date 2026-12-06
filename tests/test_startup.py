@@ -119,7 +119,12 @@ class EntrypointTests(unittest.TestCase):
         core_adapter = ModuleType("services.vrc_adapter")
         self.core_close = AsyncMock()
         core_adapter.close_vrc_core = self.core_close
+        core_adapter.get_vrc_core = lambda: object()
         self.modules["services.vrc_adapter"] = core_adapter
+        ws_module = ModuleType("utils.VRC.vrc_ws")
+        self.ws = SimpleNamespace(start=lambda: None, close=AsyncMock())
+        ws_module.VRCWebSocket = lambda core: self.ws
+        self.modules["utils.VRC.vrc_ws"] = ws_module
         self.patcher = patch.dict(sys.modules, self.modules)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
@@ -158,7 +163,10 @@ class EntrypointTests(unittest.TestCase):
         self.assertIs(bot.app, self.app)
         self.assertEqual(self.events, ["init", "adapter", "plugins", "app"])
         self.assertEqual(len(self.shutdown_hooks), 1)
-        self.assertEqual(self.startup_hooks, [], "scheduler lifecycle belongs to its plugin")
+        self.assertEqual(len(self.startup_hooks), 1, "only the independent WS startup hook belongs to bot")
+        asyncio.run(self.startup_hooks[0]())  # isolated fake; never connects
+        asyncio.run(self.shutdown_hooks[0]())
+        self.ws.close.assert_awaited_once()
 
     def test_bot_script_runs_only_after_bootstrap(self):
         runpy.run_path(str(ROOT / "bot.py"), run_name="__main__")
@@ -205,6 +213,36 @@ class EntrypointTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "core close failed"):
             asyncio.run(self.shutdown_hooks[0]())
         self.client.close.assert_awaited_once()
+
+    def test_actual_ws_cleanup_failure_propagates_after_core_http_cleanup(self):
+        # Load actual WS/Core code without importing services or user stores.
+        core_spec = importlib.util.spec_from_file_location("startup_offline_core", ROOT / "services/vrc_core.py")
+        core_module = importlib.util.module_from_spec(core_spec)
+        sys.modules[core_spec.name] = core_module
+        core_spec.loader.exec_module(core_module)
+        ws_spec = importlib.util.spec_from_file_location("startup_offline_ws", ROOT / "utils/VRC/vrc_ws.py")
+        ws_module = importlib.util.module_from_spec(ws_spec)
+        sys.modules[ws_spec.name] = ws_module
+        with patch.dict(sys.modules, {"services.vrc_core":core_module}):
+            ws_spec.loader.exec_module(ws_module)
+        bot = self.import_bot()
+        async def scenario():
+            listener = ws_module.VRCWebSocket(SimpleNamespace(closed=False))
+            socket = SimpleNamespace(close=AsyncMock(side_effect=RuntimeError("secret close details")))
+            listener._pending_sockets[id(socket)] = socket
+            bot._vrc_ws = listener
+            with self.assertRaisesRegex(ws_module.SocketCleanupError, "^socket_cleanup_failed$"):
+                await self.shutdown_hooks[0]()
+            self.core_close.assert_awaited_once()
+            self.client.close.assert_awaited_once()
+            self.assertTrue(listener._pending_sockets)
+            self.assertFalse(listener._closing_tasks)
+            socket.close = AsyncMock()
+            await listener.close()  # retry retained resource ownership
+            self.assertFalse(listener._pending_sockets)
+            await listener.close()  # historical failure no longer blocks shutdown
+            self.assertEqual(listener.state, "closed")
+        asyncio.run(scenario())
 
     def test_shutdown_does_not_hide_client_close_error(self):
         self.client.close.side_effect = RuntimeError("close failed")

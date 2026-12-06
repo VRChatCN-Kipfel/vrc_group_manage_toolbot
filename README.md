@@ -87,7 +87,7 @@ python run.py
 
 2FA 本地交互期限默认30秒，重试不延长；多种方式必须明确选择。`totp`/`emailOtp` 本地要求6位ASCII数字；恢复码保持原字符，非空、无空白且最多128字符。错误码、限速及网络故障有不同安全提示；验证已成功而最终用户查询遇到网络或限速故障时，可在原期限内重试用户查询，不重复提交代码。登录和2FA提交前再次检查 OBLP 授权，撤权或请求/会话换代时拒绝提交。
 
-首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列及OneBot接线已单独完成离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；WS及短码/角色/分页扩展仍属后续阶段。
+首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列及OneBot接线已单独完成离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；WS监听已另行完成离线审查，见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)；短码/角色/分页按各自阶段交付。
 
 ### 查询命令
 
@@ -207,6 +207,12 @@ VRChat-Group-Instance-Manage/
 - **私聊权限**：群管理及查询可由节点委托；认证仍仅私聊处理，避免群聊暴露凭据
 
 ---
+
+## WS监听（离线交付，非真实事件验收）
+
+启动钩子只启动独立WS任务，不等待握手、不发送业务通知。监听通过Core已提交generation取得局部token，固定WSS主机，禁重定向/proxy/transport日志；完整snapshot revision检查旧握手、连接和帧。401/403暂停该generation，同代状态变化不重试；429有效Retry-After不提前截断，预算内完整等待，超预算rate_paused直到换代/停止。事件只进入有界Core邮箱的allowlist标识元数据，不授权写操作、不声称可靠完整投递，也不以101或心跳续期HTTP认证。
+
+停止先WS，再Core及最终发送，最后HTTP；socket关闭失败可本地abort，仍未释放则保留资源并传播安全错误，允许幂等重试。ping/pong仅核对库配置，未真实连接或验收服务事件。详见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
 
 ## 速率限制
 

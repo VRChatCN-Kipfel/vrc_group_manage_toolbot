@@ -127,6 +127,12 @@ kick/ban在最初目标提示前固定来源、操作、canonical、参数摘要
 
 完整开发接口和后续分支隔离见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；本轮不启动真实服务，不构成部署验收。
 
+## WS本地策略及停止
+
+WS通过Core的完整SessionSnapshot(generation,state,revision)等待变化，不直接读取Cookie；握手GET /auth取得局部token后才尝试固定pipeline WSS。默认握手10秒、关闭5秒、ping30秒/pong10秒、帧256KiB、输入队列128、Core事件邮箱128；fallback jitter退避1–60秒、稳定60秒重置，均为本地预算。401/403绑定generation暂停；有效Retry-After不提前重试，超60秒预算安全rate_paused而非截到60秒。事件为有损标识元数据，不是授权、业务消息或HTTP续期。
+
+已有停机接线先停止WS，嵌套finally仍确保Core/HTTP关闭。socket关闭异常/超时尝试安全本地abort；未释放资源保留pending，close抛socket_cleanup_failed，不静默报告成功，可在资源恢复后幂等重试。真实WS/HTTP/QQ和ping/pong实帧验收未执行，不因测试通过直接部署。接口和证据见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
+
 ## 测试与上线界限
 
 见 [测试说明](TESTING.md)。离线测试替代授权后端和网络，不能证明真实服务可用。升级到当前代码后，必须先在隔离部署完成权限授予与确认，禁止直接将旧数字策略当作自动迁移成功。回滚应恢复同一版本配套代码和私有数据备份；当前没有自动回滚官方写入的功能。
