@@ -170,6 +170,23 @@ class AuthorizationTests(unittest.TestCase):
             self.assertTrue((await self.auth.authorize(self.bot, event, "bindgroup_manage", target_group_id="grp_other", target_qq_group_id="987654"))[0])
             self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other", "target_qq_group_id": "987654"}] * 2)
             self.assertIsNone(self.auth._target_context.get())
+            # 并发调用使用不同目标，提供者在子任务中也不得串用请求上下文。
+            seen_by_event = {}
+            async def concurrent_check(bot, checked_event, node):
+                await asyncio.sleep(0)
+                context = await self.providers[0](bot, checked_event, None)
+                seen_by_event.setdefault(id(checked_event), []).append(context["vrc_group_id"])
+                return self.result(node != "vrc.access.blocked")
+            self.query.side_effect = concurrent_check
+            first, second = GroupEvent(), GroupEvent()
+            results = await asyncio.gather(
+                self.auth.authorize(self.bot, first, "gkick", target_group_id="grp_alpha"),
+                self.auth.authorize(self.bot, second, "gkick", target_group_id="grp_beta"),
+            )
+            self.assertTrue(all(result[0] for result in results))
+            self.assertEqual(seen_by_event[id(first)], ["grp_alpha", "grp_alpha"])
+            self.assertEqual(seen_by_event[id(second)], ["grp_beta", "grp_beta"])
+            self.assertIsNone(self.auth._target_context.get())
             self.auth._binding = lambda user_id: None
             self.assertEqual(await self.providers[0](self.bot, PrivateEvent(), None), {"vrc_account_bound": "false"})
         asyncio.run(scenario())
