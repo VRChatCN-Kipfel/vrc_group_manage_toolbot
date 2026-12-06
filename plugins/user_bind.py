@@ -43,7 +43,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
     raw_msg = event.get_message()
 
     if text.startswith("force"):
-        # 检查权限 - force绑定需要超级管理员
+        # 强制绑定使用独立运行时节点，不依赖本地管理员名单
         allowed, error_msg = await authorize(bot, event, "bind_force")
         if not allowed:
             await bind_cmd.finish(error_msg)

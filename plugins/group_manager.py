@@ -45,14 +45,20 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
 
     await group_instances.send("正在查询群组实例...")
 
+    async def checked_query(api_call, *call_args, **call_kwargs):
+        async def invoke():
+            allowed, message = await authorize(bot, event, "instances", target_group_id=group_id)
+            if not allowed:
+                raise PermissionError(message)
+            return await api_call(*call_args, **call_kwargs)
+        return await api_guard.call_with_retry(invoke)
+
     try:
-        success, group, err = await api_guard.call_with_retry(
-            client.get_group, group_id, _endpoint="get_group")
+        success, group, err = await checked_query(client.get_group, group_id)
         if not success or not group:
             msg = format_error(err or f"无法获取群组信息: {group_id}")
         else:
-            success2, instances, err2 = await api_guard.call_with_retry(
-                client.get_group_instances, group_id, _endpoint="get_group_instances")
+            success2, instances, err2 = await checked_query(client.get_group_instances, group_id)
             if not success2:
                 msg = format_error(err2 or "获取实例列表失败")
             elif not instances:
@@ -67,9 +73,7 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
                     msg += f"{i}. {name}\n"
                     msg += f"   群组内: {inst.userCount} 人\n"
                     if inst.location and ":" in inst.location:
-                        inst_ok, detail, _ = await api_guard.call_with_retry(
-                            client.get_instance, inst.location,
-                            _endpoint="get_instance")
+                        inst_ok, detail, _ = await checked_query(client.get_instance, inst.location)
                         if inst_ok and detail:
                             cap = f"/{detail.capacity}" if detail.capacity else ""
                             msg += f"   在线: {detail.userCount}{cap} 人\n"

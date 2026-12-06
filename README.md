@@ -74,7 +74,7 @@ python run.py
 
 ## 命令参考
 
-### 系统命令（仅私聊，需配置超管及对应业务节点）
+### 系统命令（仅私聊保护凭据，需对应业务节点）
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
@@ -88,54 +88,54 @@ python run.py
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
-| `#instances` | 群聊中直接发送 | 查**当前群绑定**的 VRChat 群组活跃实例 |
+| `#instances` | 群聊中直接发送 | 查**选定目标**的 VRChat 群组活跃实例 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
-> **注意**：`#instances` 在群聊中自动使用已绑定的 VRChat 群组，无需指定 `grp_xxx`。
+> `#instances [grp_目标]` 可查询显式目标；省略时使用来源群默认目标，私聊必须指定。
 
 ### 用户绑定
 
 | 命令 | 用法 | 权限 | 说明 |
 |------|------|------|------|
 | `#bind <VRC用户ID>` | `#bind usr_xxx` | 对应节点授权 | Bio 验证码绑定（3 分钟有效） |
-| `#bind force @QQ <VRCID>` | `#bind force @某人 usr_xxx` | 配置超管＋对应节点 | 跳过验证直接绑定 |
+| `#bind force @QQ <VRCID>` | `#bind force @某人 usr_xxx` | 对应节点授权 | 跳过验证直接绑定 |
 | `#confirm` | 直接发 | 对应节点授权 | 确认 Bio 验证码，完成绑定 |
 | `#unbind` | 直接发 | 绑定存在＋对应节点 | 解绑（需二次确认） |
 | `#bindinfo [@某人]` | `#bindinfo` | 对应节点授权 | 查绑定状态 |
 
-### 群组绑定（超级管理员专用）
+### 默认群目标映射管理（运行时节点授权）
 
 | 命令 | 用法 | 权限 | 说明 |
 |------|------|------|------|
 | `#bindgroup` | 群聊中直接发送 | 对应节点授权 | 查询当前群绑定的 VRChat 群组 |
-| `#bindgroup <群ID>` | `#bindgroup grp_xxx` | 配置超管＋对应节点 | 将当前群绑定到指定 VRChat 群组 |
-| `#bindgroup unbind` | 群聊中发送 | 配置超管＋对应节点 | 解除当前群的绑定 |
-| `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 配置超管＋对应节点 | 为指定 QQ 群绑定 VRChat 群组 |
+| `#bindgroup <群ID>` | `#bindgroup grp_xxx` | 对应节点授权 | 将当前群绑定到指定 VRChat 群组 |
+| `#bindgroup unbind` | 群聊中发送 | 对应节点授权 | 解除当前群的绑定 |
+| `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 对应节点授权 | 为指定 QQ 群绑定 VRChat 群组 |
 
-> **重要**：所有群组管理指令都基于已绑定的 VRChat 群组，**不允许**在群聊中通过参数指定其他群组，防止越权操作。
+> 群管理命令支持首个参数指定 `grp_目标`，群聊和私聊均由 OBLP 根据来源与目标上下文授权。群绑定只是默认选择，不是隔离边界。
 
 ### 群管理（需对应节点授权 + Bot 有远端操作权限）
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
-| `#gmembers [页]` | `#gmembers` 或 `#gmembers 2` | 分页查看**当前群绑定**的群组成员（20人/页） |
-| `#ginvite <用户ID>` | `#ginvite usr_xxx` | 邀请用户加入**当前群绑定**的群组 |
-| `#gkick <用户ID>` | `#gkick usr_xxx` | 从**当前群绑定**的群组踢出成员（二次确认） |
-| `#gban <用户ID>` | `#gban usr_xxx` | 封禁**当前群绑定**的群组成员（二次确认） |
-| `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**当前群绑定**的群组成员 |
-| `#grole <用户ID> <角色>` | `#grole usr_xxx moderator` | 为**当前群绑定**的群组设置角色（模糊匹配） |
-| `#grequests` | 直接发送 | 查看**当前群绑定**的群组入群申请 |
-| `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**当前群绑定**的群组入群申请 |
-| `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**当前群绑定**的群组入群申请 |
-| `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 在**当前群绑定**的群组发布公告（多行命令，二次确认） |
-| `#gdelannounce <公告ID>` | `#gdelannounce ann_xxx` | 删除**当前群绑定**的群组公告（二次确认） |
-| `#gaudit` | 直接发送 | 查看**当前群绑定**的群组审核日志（最近50条） |
+| `#gmembers [页]` | `#gmembers` 或 `#gmembers 2` | 分页查看**选定目标**的群组成员（20人/页） |
+| `#ginvite <用户ID>` | `#ginvite usr_xxx` | 邀请用户加入**选定目标**的群组 |
+| `#gkick <用户ID>` | `#gkick usr_xxx` | 从**选定目标**的群组踢出成员（二次确认） |
+| `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
+| `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
+| `#grole <用户ID> <角色>` | `#grole usr_xxx moderator` | 为**选定目标**的群组设置角色（模糊匹配） |
+| `#grequests` | 直接发送 | 查看**选定目标**的群组入群申请 |
+| `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
+| `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
+| `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 在**选定目标**的群组发布公告（多行命令，二次确认） |
+| `#gdelannounce <公告ID>` | `#gdelannounce ann_xxx` | 删除**选定目标**的群组公告（二次确认） |
+| `#gaudit` | 直接发送 | 查看**选定目标**的群组审核日志（最近50条） |
 
-> **安全策略**：所有群组管理指令在群聊中**强制使用**已绑定的 VRChat 群组，即使命令中携带 `grp_xxx` 参数也会被忽略。这确保了 QQ 群管理员只能管理当前群绑定的 VRChat 群组，防止越权操作。
+> **执行一致性**：先解析目标，再交给 OBLP 授权；确认与每次执行检查同一个目标。默认映射变更不会偷偷替换已确认目标。
 
 ### 配置管理
 
-`#bot` 要求配置超管及 `vrc.config.manage`。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
+`#bot` 要求 `vrc.config.manage`，可由运行时用户或权限组授权。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
 
 详细配置、节点、限时授权和迁移步骤见 [配置指南](CONFIG_GUIDE.md)。
 
@@ -193,8 +193,8 @@ VRChat-Group-Instance-Manage/
 - **遵守 VRChat 使用条款**：频繁批量操作可能导致账号被封
 - **Cookie 是敏感凭据**，不要在群聊中公开分享
 - **BIO 验证码 3 分钟自动过期**，过时需重新绑定
-- **群组绑定安全**：群聊中所有管理指令强制使用已绑定的 VRChat 群组，防止越权操作
-- **私聊权限控制**：仅超级管理员可在私聊中使用 Bot，普通用户私聊会被拒绝
+- **目标一致性**：运行时节点决定跨群范围；实际目标必须与本次授权上下文一致
+- **私聊权限**：群管理及查询可由节点委托；认证仍仅私聊处理，避免群聊暴露凭据
 
 ---
 
@@ -213,7 +213,7 @@ VRChat-Group-Instance-Manage/
 
 ### 节点与上下文授权
 
-每个业务动作检查本次运行时节点结果；身份绑定和 QQ 角色是上下文，不是数字等级。群管理目标固定当前群绑定，确认执行前复核授权和目标。查询故障拒绝，不用超级用户 OR 旁路。
+每个业务动作检查本次运行时节点结果；身份绑定和 QQ 角色是上下文，不是数字等级。群管理目标可显式选择，默认绑定只作快捷值，确认执行前复核授权和固定目标。查询故障拒绝，不用超级用户 OR 旁路。
 
 详细节点和授权示例见 [配置指南](CONFIG_GUIDE.md)。
 
@@ -232,3 +232,16 @@ VRChat-Group-Instance-Manage/
 - [VRChat 社区 API 文档](https://vrchat.community)
 - [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
 - [CHANGELOG](./CHANGELOG.md)
+
+## 多群临时委托
+
+以下均为演示账号和目标：
+
+```text
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_alpha
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_beta
+#gkick grp_alpha usr_target
+#gkick grp_beta usr_target
+```
+
+是否限定来源 QQ 群由授权者选择；额外添加 group_id 上下文即可。没有本地临权等级，也不因用户不在 SUPERUSERS 而否决已经获得的业务节点。
