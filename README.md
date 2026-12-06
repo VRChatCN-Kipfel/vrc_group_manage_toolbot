@@ -2,6 +2,8 @@
 
 基于 NoneBot2 + OneBot V11 的 QQ Bot，用于通过 QQ 管理 VRChat 群组。
 
+> **授权迁移提示：** 当前权限由 LuckPerms 0.2.3 接入层管理，旧数字等级和本地名单不自动迁移。上线前按 [配置指南](CONFIG_GUIDE.md) 显式授予业务节点；没有节点授权时拒绝。
+
 ## 功能概览
 
 | 模块 | 命令数 | 说明 |
@@ -19,7 +21,7 @@
 ### 1. 安装依赖
 
 ```bash
-pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0"
+pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0" "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3"
 ```
 
 ### 2. 配置环境变量
@@ -40,6 +42,8 @@ COMMAND_START=["#", "!", ""]
 # Bot 昵称（用于 @Bot 触发）
 NICKNAME=["Bot昵称"]
 ```
+
+配置官方 LuckPerms 服务及 OBLP 连接，参见 [配置指南](CONFIG_GUIDE.md)。SUPERUSERS 只引导权限管理授权，不自动开放业务节点。
 
 ### 3. 启动 Bot
 
@@ -70,7 +74,7 @@ python run.py
 
 ## 命令参考
 
-### 系统命令
+### 系统命令（仅私聊，需配置超管及对应业务节点）
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
@@ -93,24 +97,24 @@ python run.py
 
 | 命令 | 用法 | 权限 | 说明 |
 |------|------|------|------|
-| `#bind <VRC用户ID>` | `#bind usr_xxx` | 任何人 | Bio 验证码绑定（3 分钟有效） |
-| `#bind force @QQ <VRCID>` | `#bind force @某人 usr_xxx` | 超管 | 跳过验证直接绑定 |
-| `#confirm` | 直接发 | 任何人 | 确认 Bio 验证码，完成绑定 |
-| `#unbind` | 直接发 | 已绑定用户 | 解绑（需二次确认） |
-| `#bindinfo [@某人]` | `#bindinfo` | 任何人 | 查绑定状态 |
+| `#bind <VRC用户ID>` | `#bind usr_xxx` | 对应节点授权 | Bio 验证码绑定（3 分钟有效） |
+| `#bind force @QQ <VRCID>` | `#bind force @某人 usr_xxx` | 配置超管＋对应节点 | 跳过验证直接绑定 |
+| `#confirm` | 直接发 | 对应节点授权 | 确认 Bio 验证码，完成绑定 |
+| `#unbind` | 直接发 | 绑定存在＋对应节点 | 解绑（需二次确认） |
+| `#bindinfo [@某人]` | `#bindinfo` | 对应节点授权 | 查绑定状态 |
 
 ### 群组绑定（超级管理员专用）
 
 | 命令 | 用法 | 权限 | 说明 |
 |------|------|------|------|
-| `#bindgroup` | 群聊中直接发送 | 任何人 | 查询当前群绑定的 VRChat 群组 |
-| `#bindgroup <群ID>` | `#bindgroup grp_xxx` | 超管 | 将当前群绑定到指定 VRChat 群组 |
-| `#bindgroup unbind` | 群聊中发送 | 超管 | 解除当前群的绑定 |
-| `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 超管 | 为指定 QQ 群绑定 VRChat 群组 |
+| `#bindgroup` | 群聊中直接发送 | 对应节点授权 | 查询当前群绑定的 VRChat 群组 |
+| `#bindgroup <群ID>` | `#bindgroup grp_xxx` | 配置超管＋对应节点 | 将当前群绑定到指定 VRChat 群组 |
+| `#bindgroup unbind` | 群聊中发送 | 配置超管＋对应节点 | 解除当前群的绑定 |
+| `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 配置超管＋对应节点 | 为指定 QQ 群绑定 VRChat 群组 |
 
 > **重要**：所有群组管理指令都基于已绑定的 VRChat 群组，**不允许**在群聊中通过参数指定其他群组，防止越权操作。
 
-### 群管理（需 QQ 群管理员权限 + Bot 有 VRChat 群管理权限）
+### 群管理（需对应节点授权 + Bot 有远端操作权限）
 
 | 命令 | 用法 | 说明 |
 |------|------|------|
@@ -129,30 +133,11 @@ python run.py
 
 > **安全策略**：所有群组管理指令在群聊中**强制使用**已绑定的 VRChat 群组，即使命令中携带 `grp_xxx` 参数也会被忽略。这确保了 QQ 群管理员只能管理当前群绑定的 VRChat 群组，防止越权操作。
 
-### ⚙️ 配置管理（仅超级管理员）
+### 配置管理
 
-| 命令 | 用法 | 说明 |
-|------|------|------|
-| `#bot` | 直接发 | 显示帮助信息 |
-| `#bot status` | 直接发 | 查看当前群配置状态 |
-| `#bot list` | 直接发 | 列出所有可配置命令 |
-| `#bot enable <命令>` | `#bot enable gban` | 启用指定命令 |
-| `#bot disable <命令>` | `#bot disable gkick` | 禁用指定命令 |
-| `#bot permission <命令> <权限>` | `#bot permission whereis user` | 设置命令权限 |
-| `#bot settemppermission @QQ <权限>` | `#bot settemppermission @某人 3` | 临时设定某人权限 (重启失效) |
-| `#bot cleartemppermission @QQ` | `#bot cleartemppermission @某人` | 清除某人临时权限 |
-| `#bot temppermissions` | 直接发 | 查看所有临时权限设置 |
-| `#bot reset [命令]` | `#bot reset` 或 `#bot reset gban` | 重置配置 |
+`#bot` 要求配置超管及 `vrc.config.manage`。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
 
-**权限等级**: 
-- `0/unbound_user` - 未绑定成员
-- `1/bound_user` - 已绑定成员
-- `2/unbound_admin` - 未绑定管理员
-- `3/bound_admin` - 已绑定管理员
-- `4/owner` - 群主
-- `5/superuser` - 超级管理员
-
-详细文档请查看 [CONFIG_GUIDE.md](./CONFIG_GUIDE.md)
+详细配置、节点、限时授权和迁移步骤见 [配置指南](CONFIG_GUIDE.md)。
 
 ---
 
@@ -175,7 +160,8 @@ VRChat-Group-Instance-Manage/
 │
 ├── services/               # 服务层（插件 ↔ 后端）
 │   ├── api_guard.py        # 速率控制 + 指数退避 + 缓存
-│   ├── permission.py       # 六级权限判断
+│   ├── authorization.py    # LuckPerms 业务授权与上下文
+│   ├── permission.py       # 已退役接口的迁移提示
 │   ├── message_utils.py    # 消息格式化/分段
 │   ├── user_binding.py     # 绑定数据持久化
 │   ├── group_config.py     # 每群独立配置
@@ -225,29 +211,11 @@ VRChat-Group-Instance-Manage/
 
 ## 权限体系
 
-### 六级权限体系
+### 节点与上下文授权
 
-系统根据 **QQ身份** 与 **VRChat绑定状态** 自动判定 6 级权限：
+每个业务动作检查本次运行时节点结果；身份绑定和 QQ 角色是上下文，不是数字等级。群管理目标固定当前群绑定，确认执行前复核授权和目标。查询故障拒绝，不用超级用户 OR 旁路。
 
-| 等级 | 身份描述 | 说明 |
-|------|----------|------|
-| Lv0 | 未绑定普通成员 | 刚进群或未绑定 VRC 账号的用户 |
-| Lv1 | 已绑定普通成员 | 已完成 `/bind` 验证的活跃用户 |
-| Lv2 | 未绑定管理员 | QQ 管理员但未绑定 VRC 账号 |
-| Lv3 | 已绑定管理员 | QQ 管理员且已绑定 VRC 账号 |
-| Lv4 | 群主 | QQ 群主（拥有最高群内管理权） |
-| Lv5 | 超级管理员 | `.env` 中配置的 Bot 运营者 |
-
-**配置示例：**
-```bash
-# 仅允许已绑定的管理员查看群成员
-#bot permission gmembers bound_admin
-
-# 封禁操作仅限群主执行
-#bot permission gban owner
-```
-
-详见 [CONFIG_GUIDE.md](./CONFIG_GUIDE.md)
+详细节点和授权示例见 [配置指南](CONFIG_GUIDE.md)。
 
 ### ⏰ 定时任务调度
 

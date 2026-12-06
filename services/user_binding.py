@@ -32,9 +32,8 @@ class UserBindingStore:
                 self._bindings = {
                     k: BindingRecord(**v) for k, v in data.items()
                 }
-            except (json.JSONDecodeError, Exception) as e:
-                logger.error(f"Failed to load bindings, resetting: {e}")
-                self._bindings = {}
+            except Exception as error:
+                raise RuntimeError("账号绑定读取失败，禁止清空身份状态") from error
 
     def _save(self):
         self._file.parent.mkdir(parents=True, exist_ok=True)

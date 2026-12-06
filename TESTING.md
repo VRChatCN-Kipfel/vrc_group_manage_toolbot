@@ -5,18 +5,18 @@
 在仓库根目录，使用已安装项目依赖的 Python 环境执行：
 
 ```bash
-python -B -m unittest discover -s tests -p test_startup.py -v
+python -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 Windows 上可直接使用项目虚拟环境：
 
 ```powershell
-.venv/Scripts/python.exe -B -m unittest discover -s tests -p test_startup.py -v
+.venv/Scripts/python.exe -B -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
 这组测试校验 TOML、真实 NoneBot 配置解析器、库插件依赖声明，以及命令行/ASGI 入口的初始化顺序、插件失败中止和客户端关闭。入口测试替换框架、服务器及业务模块；配置解析测试替换插件加载边界。不会读取 `.env`、访问真实运行数据、启动服务器、启动调度器或请求 VRChat。
 
-这些测试不等于全量集成测试。下方为历史人工测试记录，本轮没有重新验证；根目录的 `test_config.py` 会导入真实服务并写配置，不包含在上述离线测试范围内。
+这些测试不等于全量集成测试。授权适配保持 8 项合并矩阵，候选 Cookie 切换只保留 1 项集中回归，加上原有 12 项启动测试共 21 项。测试目录内使用模拟后端/网络；配置保存仅在独立缓存测试目录进行，不接触真实数据。`test_config.py` 已改为相同隔离测试的兼容启动入口，不再调用旧等级接口或写入实际群配置。下方为历史人工测试记录，本轮没有重新验证，不能作为新版上线证据。
 
 ## 已完成测试 ✅
 

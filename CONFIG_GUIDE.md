@@ -1,340 +1,104 @@
-# 功能开关与权限配置系统
+# 业务开关与 LuckPerms 授权
 
-## 📋 概述
+> 本版本不再使用 Lv0–Lv5。升级后旧数字等级、临权和黑名单不会自动导入授权；业务节点未授予时拒绝。首次上线前必须按本文配置并在隔离环境验证。
 
-本系统提供了细粒度的功能控制，允许超级管理员为每个QQ群单独配置：
-- ✅/❌ **功能开关**：启用或禁用特定命令
-- 🔐 **权限等级**：设置执行命令所需的最低权限
+## 职责分工
 
-## 🎯 核心特性
+- `#bot` 管理当前 QQ 群的业务开关、状态和默认开关重置。
+- `/lp` 管理用户、权限组、继承、上下文、临时授权和限制策略。
+- 群聊的 VRChat 操作对象仍固定为当前 QQ 群绑定的目标，不从命令正文接受其它目标群。
+- QQ 角色及绑定是上下文事实，不自动授予业务权限。
+- 官方后端健康与连接要求见 [OBLP 安装指南](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/安装与配置)。本项目依赖 OBLP `>=0.2.3,<0.3`，仅设置 SUPERUSERS 不足以授予 vrc.*。
 
-### 1. 按群配置
-每个QQ群都有独立的配置，互不影响。
+## 首次授权与恢复
 
-### 2. 六级权限体系
-| 等级 | 名称 | 说明 |
-|------|------|------|
-| 0 | UNBOUND_USER | 未绑定普通成员 |
-| 1 | BOUND_USER | 已绑定普通成员 |
-| 2 | UNBOUND_ADMIN | 未绑定管理员 |
-| 3 | BOUND_ADMIN | 已绑定管理员 |
-| 4 | OWNER | 群主 |
-| 5 | SUPERUSER | 机器人超级管理员 |
+1. 停止旧版本，备份本地配置/账号绑定/Cookie及官方权限数据。不要提交备份。
+2. 部署并配置官方 LuckPerms 服务，配置 OBLP 连接。外部模式连接现有服务；托管模式会下载制品并启动 Java，必须由运营者明确选择。本轮开发未启动任何服务。
+3. 配置管理员 SUPERUSERS。OBLP 启动时只授予保留组的 luckperms.* 管理能力，不授予 vrc.*。
+4. 管理员使用 `/lp` 显式授予自身必要的业务节点，然后在隔离环境核对普通用户、跨群、拒绝及到期行为。
+5. 身份/上下文/后端查询故障时拒绝，不回退到数字等级或 SUPERUSER OR 放行。恢复权限可通过官方后端控制台或已授权 `/lp` 管理入口进行；不能靠 #bot reset 重置授权。
 
-### 3. 默认配置
-所有命令都有合理的默认权限设置，开箱即用。
+以下聊天命令使用虚构账号 `123456`、虚构群 `987654`，替换为实际对象后执行：
 
----
-
-## 🔧 配置管理命令
-
-**注意：以下命令仅超级管理员可用**
-
-### 查看帮助
-```
-#bot
+```text
+/lp user 123456 permission set vrc.config.manage true group_id=987654
+/lp user 123456 permission set vrc.group.binding.manage true group_id=987654
+/lp user 123456 permission set vrc.instances.read true group_id=987654
+/lp user 123456 permission settemp vrc.group.kick true 30m group_id=987654
+/lp check 123456 vrc.group.kick group_id=987654
+/lp user 123456 permission unsettemp vrc.group.kick group_id=987654
 ```
 
-### 查看当前群配置状态
-```
+开启命令不等于授予节点；撤销直接用户节点也不等于撤销继承授权。最终结果由官方后端决定。上下文限定授权前检查并移除同节点的无上下文允许项。不要盲目授予 `vrc.*`：它也可能匹配正向限制节点导致业务被拒绝。
+
+## 业务配置命令
+
+`#bot` 仅群聊可用，要求配置超级管理员身份 **且** `vrc.config.manage`，不存在绕过节点的超管路径。
+
+```text
 #bot status
-```
-显示：
-- 基本配置（默认群组、通知等）
-- 已自定义的命令配置
-- 与默认配置的差异
-
-### 列出所有可配置命令
-```
 #bot list
-```
-显示所有24个命令的当前状态和权限，标记已自定义的配置 ⚙️
-
-### 启用命令
-```
-#bot enable <命令名>
-```
-示例：
-```
-#bot enable gban
-```
-
-### 禁用命令
-```
-#bot disable <命令名>
-```
-示例：
-```
+#bot enable gkick
 #bot disable gkick
+#bot switch admin_ops off
+#bot switch user_bind off
+#bot reset gkick
 ```
 
-### 设置命令权限
-```
-#bot permission <命令名> <权限等级>
-```
+- `list` 显示命令开关与固定业务节点；`reset` 仅恢复历史功能开关默认值，不改官方授权、总开关或旧等级记录。
+- `admin_ops` 管理操作总闸和 `user_bind` 绑定总闸均参与实际授权前检查。
+- `permission`、`settemppermission`、`cleartemppermission`、`temppermissions`、`blacklist` 旧子命令只提示迁移，不执行写入。
+- 旧 JSON 的 permission 字段兼容保留，不再用于计算；旧黑名单文件不会被当前权限层读取、删除或自动翻译。上线前由运营者手工迁移，未迁移旧封禁不保证继续有效。
+- 群配置读取错误导致启动或操作失败，不能清空再写默认值；修复源文件后重试。查询不持久化默认记录；显式修改采用临时文件加替换保存。
 
-权限等级可以用数字或名称：
-- `0` 或 `unbound_user` - 未绑定成员
-- `1` 或 `bound_user` - 已绑定成员
-- `2` 或 `unbound_admin` - 未绑定管理员
-- `3` 或 `bound_admin` - 已绑定管理员
-- `4` 或 `owner` - 群主
-- `5` 或 `superuser` - 超级管理员
+## 限制与白名单策略
 
-示例：
-```
-#bot permission whereis user        # 所有人都可查询位置
-#bot permission gban owner          # 仅群主可封禁
-#bot permission bind 2              # 仅超管可绑定（用数字）
-```
+本项目对每个主动业务动作检查 `vrc.access.blocked`，然后检查对应允许节点：
 
-### 临时权限管理
-**注意：以下设置仅在 Bot 本次运行期间生效，重启后自动清除。**
+- 限制节点本次结果 true：拒绝，不检查业务允许节点。
+- 限制节点 false 或 undefined：继续检查本次业务允许节点。
+- 任一查询故障：拒绝。
+- 业务允许节点必须 true；false 或 undefined 不放行。
 
-#### 设定临时权限
-```
-#bot settemppermission @QQ号 <权限等级>
-```
-示例：
-```bash
-# 紧急剥夺某管理员的权限
-#bot settemppermission @捣乱的管理 0
+名单本身由使用者运行时定义，不另存本地名单：
 
-# 临时授权某人协助管理
-#bot settemppermission @热心成员 bound_admin
+```text
+/lp user 123456 permission set vrc.access.blocked true group_id=987654
+/lp user 123456 permission unset vrc.access.blocked group_id=987654
 ```
 
-#### 查看临时权限列表
-```
-#bot temppermissions
-```
-显示当前所有被临时修改过权限的用户及其等级。
+正向限制标记不是“所有 false 必须压过 true”的自定义计算器；标记自身的最终结果仍由官方继承、上下文和优先规则决定。移除标记前检查是否还从权限组继承；`unset` 与 `unsettemp` 分别删除永久和临时节点，必须提供原上下文。不要增加 `require(...) | GROUP_ADMIN` 原生旁路。
 
-### 重置配置
-```
-#bot reset [命令名]
-```
+## 业务节点与上下文
 
-- 不带参数：重置所有命令为默认配置
-- 带参数：重置指定命令
+完整节点表以 [ACTIONS](services/authorization.py) 和 `#bot list` 为准。
 
-示例：
-```
-#bot reset gban           # 重置单个命令
-#bot reset                # 重置所有命令
-```
+| 操作族 | 主要节点 |
+|---|---|
+| 认证（仅私聊，另需配置超管） | vrc.auth.login / verify / inspect |
+| 查询 | vrc.instances.read、vrc.users.locate、vrc.users.binding.read |
+| 用户绑定 | vrc.binding.create / confirm / remove / force |
+| 群绑定 | vrc.group.binding.read / manage |
+| 群管理 | vrc.group.members.read、invite、kick、ban、unban、roles.assign |
+| 申请与公告 | vrc.group.requests.read / accept / reject、announcements.create / delete、audit.read |
+| 欢迎与配置 | vrc.welcome.read / manage、vrc.config.manage |
 
----
+表中斜杠表示共享前缀的独立节点，不是实际节点字符串。认证、强制绑定、群绑定修改及配置管理保留配置超管硬约束，并且仍需节点授权。
 
-## 📊 命令分类及默认权限
+OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。本项目提供 `vrc_account_bound=true|false` 和有绑定时的 `vrc_group_id`。节点可限制绑定或目标群，不接受消息正文伪造这些事实。私聊查询使用管理员全局节点；目前不支持以消息提供的目标群覆盖可信群上下文。
 
-### 系统/认证模块（默认：未绑定成员）
-- `vrclLogin` - 登录
-- `2fa` - 两步验证
-- `vrcCheck` - 检查登录状态
-
-### 查询模块（默认：已绑定成员）
-- `whereis` - 查询用户位置
-- `instances` - 查询群组实例
-- `whois` - 查询绑定用户状态
-
-### 用户绑定模块（默认：未绑定成员）
-- `bind` - 绑定VRChat账号
-- `confirm` - 确认绑定
-
-**特殊**：`unbind`, `bindinfo` 默认需要 **已绑定成员 (Lv1)** 权限。
-
-### 群组管理模块
-- **常规管理 (默认: 已绑定管理员 Lv3)**: `gmembers`, `ginvite`, `grequests`, `gaccept`, `greject`, `gannounce`, `gaudit`
-- **高危操作 (默认: 群主 Lv4)**: `gkick`, `gban`, `gunban`, `grole`, `gdelannounce`
-
----
-
-## 💡 使用场景示例
-
-### 场景1：只开放查询功能，禁用所有管理操作
-```bash
-# 禁用所有群组管理命令
-#bot disable gmembers
-#bot disable ginvite
-#bot disable gkick
-#bot disable gban
-#bot disable gunban
-#bot disable grole
-#bot disable grequests
-#bot disable gaccept
-#bot disable greject
-#bot disable gannounce
-#bot disable gdelannounce
-#bot disable gaudit
-
-# 或者批量重置为更高权限（让普通人也无法使用）
-#bot permission gmembers superuser
-#bot permission ginvite superuser
-# ... （对其他管理命令同样操作）
+```text
+/lp user 123456 permission set vrc.group.kick true group_id=987654 vrc_account_bound=true
 ```
 
-### 场景2：允许所有人使用绑定功能，但禁止解绑
-```bash
-#bot permission bind user      # 任何人都可绑定
-#bot permission unbind admin   # 仅管理员可解绑（防止误操作）
-```
+每次确认执行前重新查询节点并核对目标群。改绑或撤权后，旧确认不继续执行。
 
-### 场景3：临时禁用某个有问题的命令
-```bash
-#bot disable instances    # 暂时关闭实例查询
-# ... 修复问题后 ...
-#bot enable instances     # 重新启用
-```
+## 自动欢迎策略与待决策项
 
-### 场景4：提高敏感操作的权限要求
-```bash
-#bot permission gban superuser      # 封禁需要超管
-#bot permission gkick superuser     # 踢人需要超管
-#bot permission gannounce admin     # 发布公告保持管理员权限
-```
+自动欢迎不是新成员主动调用命令；当前只执行管理员通过 `vrc.welcome.manage` 保存的欢迎配置，并检查全局 welcome_enabled 和群 welcome 开关。不会构造虚假 MessageEvent 或 QQ 角色，也不查询新成员消息权限。旧 notify_enabled 字段保留但不是此发送总闸。
 
----
+是否让新成员的运行时限制名单影响自动欢迎属于产品策略，待用户确认；当前不能承诺该过滤生效。绑定仅作身份事实；是否要求操作者自身拥有 VRChat 群管理能力、可赋角色白名单，也需要独立产品策略，不用显示名猜测替代远端 Bot 权限。
 
-## 🔍 配置文件位置
+## 测试与上线界限
 
-配置存储在：
-```
-data/vrc_toolbot/group_configs.json
-```
-
-每个群的配置格式：
-```json
-{
-  "123456789": {
-    "qq_group_id": "123456789",
-    "default_vrc_group": null,
-    "notify_enabled": false,
-    "admin_ops_enabled": true,
-    "allow_user_bind": true,
-    "commands": {
-      "gban": {
-        "enabled": true,
-        "permission": 1
-      },
-      "whereis": {
-        "enabled": false,
-        "permission": 0
-      }
-      // ... 其他命令配置
-    }
-  }
-}
-```
-
-**建议**：优先使用 `#bot` 命令进行配置，避免手动编辑JSON文件导致格式错误。
-
----
-
-## ⚠️ 注意事项
-
-1. **配置管理命令本身不可禁用**
-   - `bot` 命令始终保持超级管理员权限
-   - 无法通过 `#bot disable bot` 禁用
-
-2. **权限检查优先级**
-   - 首先检查功能是否启用
-   - 然后检查用户权限等级
-   - 任一条件不满足则拒绝执行
-
-3. **force绑定特殊处理**
-   - `#bind force` 始终要求超级管理员权限
-   - 即使将 `bind` 权限设为 `user`，force子命令仍需要超管
-
-4. **配置持久化**
-   - 所有修改立即保存到磁盘
-   - 重启Bot后配置依然有效
-
-5. **默认值自动填充**
-   - 新加入的群自动获得默认配置
-   - 新增命令时自动使用默认设置
-
----
-
-## 🛠️ 技术实现
-
-### 核心组件
-
-1. **CommandConfig** (`services/group_config.py`)
-   - 单个命令的配置模型
-   - 包含 `enabled` 和 `permission` 字段
-
-2. **GroupConfig** (`services/group_config.py`)
-   - 群组配置模型
-   - 包含所有命令的配置字典
-   - 提供便捷的读写方法
-
-3. **check_command_permission** (`services/permission.py`)
-   - 统一的权限检查函数
-   - 返回 `(是否允许, 错误消息)`
-
-4. **config_manager插件** (`plugins/config_manager.py`)
-   - 提供 `#bot` 命令族
-   - 仅超级管理员可访问
-
-### 工作流程
-
-```
-用户发送命令
-    ↓
-插件handler接收
-    ↓
-调用 check_command_permission(bot, event, command_name)
-    ↓
-获取群组配置 → 检查enabled → 检查permission
-    ↓
-返回 (True, "") 或 (False, "错误消息")
-    ↓
-根据结果继续执行或终止
-```
-
----
-
-## 📝 扩展指南
-
-### 添加新命令
-
-1. 在 `COMMAND_DEFAULTS` 中添加默认配置：
-```python
-COMMAND_DEFAULTS = {
-    # ... 现有命令 ...
-    "newcommand": {"enabled": True, "permission": PermissionLevel.USER},
-}
-```
-
-2. 在插件中使用权限检查：
-```python
-@new_cmd.handle()
-async def handle_new(bot: Bot, event: GroupMessageEvent):
-    allowed, error_msg = await check_command_permission(bot, event, "newcommand")
-    if not allowed:
-        await new_cmd.finish(error_msg)
-    
-    # ... 正常逻辑 ...
-```
-
-3. 更新文档和测试
-
----
-
-## ❓ 常见问题
-
-**Q: 如何快速查看所有被禁用的命令？**
-A: 使用 `#bot status`，会列出所有与默认配置不同的命令。
-
-**Q: 配置错了怎么办？**
-A: 使用 `#bot reset` 重置所有配置，或 `#bot reset <命令>` 重置单个命令。
-
-**Q: 能否为不同用户设置不同权限？**
-A: 目前只支持基于角色的权限（普通用户/群管理/超管），不支持针对单个用户的权限设置。
-
-**Q: 配置会影响所有群吗？**
-A: 不会，每个群有独立的配置。
-
-**Q: 如何备份配置？**
-A: 直接复制 `data/vrc_toolbot/group_configs.json` 文件即可。
+见 [测试说明](TESTING.md)。离线测试替代授权后端和网络，不能证明真实服务可用。升级到当前代码后，必须先在隔离部署完成权限授予与确认，禁止直接将旧数字策略当作自动迁移成功。回滚应恢复同一版本配套代码和私有数据备份；当前没有自动回滚官方写入的功能。
