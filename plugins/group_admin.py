@@ -5,9 +5,9 @@ from nonebot.typing import T_State
 from typing import Optional
 
 from utils import get_vrc_client, ensure_vrc_auth
-from services.api_guard import api_guard
+from services.vrc_adapter import call_vrc, prepare_confirmation
 from services.authorization import authorize, resolve_target
-from services.message_utils import format_success, format_error, send_long_message
+from services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
 
 
 async def require_auth(matcher, client=None):
@@ -16,13 +16,7 @@ async def require_auth(matcher, client=None):
 
 
 async def call_authorized(bot, event, action, group_id, api_call, *args, **kwargs):
-    """限速等待和每次重试之后，紧邻远端调用重新授权。"""
-    async def checked_call(*call_args, **call_kwargs):
-        allowed, error_msg = await authorize(bot, event, action, expected_group_id=group_id)
-        if not allowed:
-            raise PermissionError(error_msg)
-        return await api_call(*call_args, **call_kwargs)
-    return await api_guard.call_with_retry(checked_call, *args, **kwargs)
+    return await call_vrc(bot, event, action, group_id, api_call, *args, **kwargs)
 
 
 async def select_target(bot, event, matcher, action, text):
@@ -50,7 +44,9 @@ gmembers_cmd = on_command("gmembers", priority=5, block=True)
 @gmembers_cmd.handle()
 async def handle_gmembers(bot: Bot, event: MessageEvent, state: T_State,
                           args: Message = CommandArg()):
+    gmembers_cmd = ProtectedMatcher(globals()["gmembers_cmd"], bot, event, "gmembers")
     group_id, text = await select_target(bot, event, gmembers_cmd, "gmembers", args.extract_plain_text().strip())
+    gmembers_cmd.target = group_id
     parts = text.split()
 
 
@@ -99,7 +95,9 @@ ginvite_cmd = on_command("ginvite", priority=5, block=True)
 
 @ginvite_cmd.handle()
 async def handle_ginvite(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    ginvite_cmd = ProtectedMatcher(globals()["ginvite_cmd"], bot, event, "ginvite")
     group_id, text = await select_target(bot, event, ginvite_cmd, "ginvite", args.extract_plain_text().strip())
+    ginvite_cmd.target = group_id
     parts = text.split()
 
     
@@ -137,7 +135,9 @@ gkick_cmd = on_command("gkick", priority=5, block=True)
 @gkick_cmd.handle()
 async def handle_gkick_pre(bot: Bot, event: MessageEvent, state: T_State,
                            args: Message = CommandArg()):
+    gkick_cmd = ProtectedMatcher(globals()["gkick_cmd"], bot, event, "gkick")
     group_id, text = await select_target(bot, event, gkick_cmd, "gkick", args.extract_plain_text().strip())
+    gkick_cmd.target = group_id
     parts = text.split()
 
     
@@ -149,12 +149,15 @@ async def handle_gkick_pre(bot: Bot, event: MessageEvent, state: T_State,
 
     state["group_id"] = group_id
     state["user_id"] = parts[0]
+    state["confirmation_proof"] = prepare_confirmation(bot, event, "gkick", group_id, "kick_user_from_group", group_id, state["user_id"])
     await gkick_cmd.send(f"目标 VRChat 群：{group_id}")
 
 
 @gkick_cmd.got("confirm", prompt="⚠️ 确认将此用户踢出选定群组？回复 'yes' 确认，其他任意键取消")
 async def handle_gkick_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                 confirm: str = ArgPlainText()):
+    gkick_cmd = ProtectedMatcher(globals()["gkick_cmd"], bot, event, "gkick")
+    gkick_cmd.target = state["group_id"]
     if confirm.strip().lower() != "yes":
         await gkick_cmd.finish("操作已取消")
 
@@ -169,7 +172,7 @@ async def handle_gkick_confirm(bot: Bot, event: MessageEvent, state: T_State,
         client.kick_user_from_group,
         state["group_id"],
         state["user_id"],
-        _endpoint="kick_group_member",
+        _confirmation=state.get("confirmation_proof"),
     )
 
     if success:
@@ -186,7 +189,9 @@ gban_cmd = on_command("gban", priority=5, block=True)
 @gban_cmd.handle()
 async def handle_gban_pre(bot: Bot, event: MessageEvent, state: T_State,
                           args: Message = CommandArg()):
+    gban_cmd = ProtectedMatcher(globals()["gban_cmd"], bot, event, "gban")
     group_id, text = await select_target(bot, event, gban_cmd, "gban", args.extract_plain_text().strip())
+    gban_cmd.target = group_id
     parts = text.split()
 
     
@@ -198,12 +203,15 @@ async def handle_gban_pre(bot: Bot, event: MessageEvent, state: T_State,
 
     state["group_id"] = group_id
     state["user_id"] = parts[0]
+    state["confirmation_proof"] = prepare_confirmation(bot, event, "gban", group_id, "ban_user_from_group", group_id, state["user_id"])
     await gban_cmd.send(f"目标 VRChat 群：{group_id}")
 
 
 @gban_cmd.got("confirm", prompt="⚠️ 确认在选定群组封禁此用户？回复 'yes' 确认，其他任意键取消")
 async def handle_gban_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                confirm: str = ArgPlainText()):
+    gban_cmd = ProtectedMatcher(globals()["gban_cmd"], bot, event, "gban")
+    gban_cmd.target = state["group_id"]
     if confirm.strip().lower() != "yes":
         await gban_cmd.finish("操作已取消")
 
@@ -218,7 +226,7 @@ async def handle_gban_confirm(bot: Bot, event: MessageEvent, state: T_State,
         client.ban_user_from_group,
         state["group_id"],
         state["user_id"],
-        _endpoint="ban_user",
+        _confirmation=state.get("confirmation_proof"),
     )
 
     if success:
@@ -234,7 +242,9 @@ gunban_cmd = on_command("gunban", priority=5, block=True)
 
 @gunban_cmd.handle()
 async def handle_gunban(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    gunban_cmd = ProtectedMatcher(globals()["gunban_cmd"], bot, event, "gunban")
     group_id, text = await select_target(bot, event, gunban_cmd, "gunban", args.extract_plain_text().strip())
+    gunban_cmd.target = group_id
     parts = text.split()
 
     
@@ -271,57 +281,11 @@ grole_cmd = on_command("grole", priority=5, block=True)
 
 @grole_cmd.handle()
 async def handle_grole(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    group_id, text = await select_target(bot, event, grole_cmd, "grole", args.extract_plain_text().strip())
-    parts = text.split()
-
-    
-    if len(parts) < 2:
-        await grole_cmd.finish(format_error(
-            "参数不足",
-            "用法: #grole <用户ID> <角色名>",
-        ))
-
-    user_id = parts[0]
-    role_name = " ".join(parts[1:])
-
-    await require_auth(grole_cmd)
-
-    client = get_vrc_client()
-
-    success, roles, error = await call_authorized(bot, event, "grole", group_id,
-        client.get_group_roles,
-        group_id,
-        _endpoint="get_group_roles",
-    )
-
-    if not success:
-        await grole_cmd.finish(format_error(error or "获取角色列表失败"))
-
-    role_name_lower = role_name.lower()
-    matched_role = None
-    for role in roles:
-        if role_name_lower in role.name.lower() or role.id == role_name:
-            matched_role = role
-            break
-
-    if not matched_role:
-        role_list = "\n".join(f"  • {r.name} ({r.id})" for r in roles)
-        await grole_cmd.finish(f"未找到角色 '{role_name}'\n可用角色:\n{role_list}")
-
-    score, data, error = await call_authorized(bot, event, "grole", group_id,
-        client.update_member_role,
-        group_id,
-        user_id,
-        [matched_role.id],
-        _endpoint="update_member_role",
-    )
-
-    if score:
-        await grole_cmd.finish(format_success(
-            f"已将 {user_id} 的角色设置为: {matched_role.name}"
-        ))
-    else:
-        await grole_cmd.finish(format_error(error or "设置角色失败"))
+    grole_cmd = ProtectedMatcher(globals()["grole_cmd"], bot, event, "grole")
+    allowed, error_msg = await authorize(bot, event, "grole")
+    if not allowed:
+        await grole_cmd.finish(error_msg)
+    await grole_cmd.finish("旧整表角色设置接口未获协议支持，已停用；角色增删功能待后续阶段提供")
 
 
 # ── grequests ──
@@ -331,7 +295,9 @@ grequests_cmd = on_command("grequests", priority=5, block=True)
 
 @grequests_cmd.handle()
 async def handle_grequests(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    grequests_cmd = ProtectedMatcher(globals()["grequests_cmd"], bot, event, "grequests")
     group_id, text = await select_target(bot, event, grequests_cmd, "grequests", args.extract_plain_text().strip())
+    grequests_cmd.target = group_id
 
 
     await grequests_cmd.send("正在查询入群申请...")
@@ -370,7 +336,9 @@ gaccept_cmd = on_command("gaccept", priority=5, block=True)
 
 @gaccept_cmd.handle()
 async def handle_gaccept(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    gaccept_cmd = ProtectedMatcher(globals()["gaccept_cmd"], bot, event, "gaccept")
     group_id, text = await select_target(bot, event, gaccept_cmd, "gaccept", args.extract_plain_text().strip())
+    gaccept_cmd.target = group_id
     parts = text.split()
 
     
@@ -408,7 +376,9 @@ greject_cmd = on_command("greject", priority=5, block=True)
 
 @greject_cmd.handle()
 async def handle_greject(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    greject_cmd = ProtectedMatcher(globals()["greject_cmd"], bot, event, "greject")
     group_id, text = await select_target(bot, event, greject_cmd, "greject", args.extract_plain_text().strip())
+    greject_cmd.target = group_id
     parts = text.split()
 
     
@@ -447,7 +417,9 @@ gannounce_cmd = on_command("gannounce", priority=5, block=True)
 @gannounce_cmd.handle()
 async def handle_gannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
                                args: Message = CommandArg()):
+    gannounce_cmd = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, "gannounce")
     group_id, text = await select_target(bot, event, gannounce_cmd, "gannounce", args.extract_plain_text().strip())
+    gannounce_cmd.target = group_id
     lines = text.split("\n", 1)
 
 
@@ -460,12 +432,14 @@ async def handle_gannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
     state["group_id"] = group_id
     state["title"] = title
     state["content"] = content
-    await gannounce_cmd.send(f"⚠️ 确认发布此公告？\n目标群: {group_id}\n标题: {title}\n内容: {content}\n\n回复 'yes' 确认，其他任意键取消")
+    await gannounce_cmd.send(f"⚠️ 此旧公告接口会替换当前公告，不是新增帖子。确认发布？\n目标群: {group_id}\n标题: {title}\n内容: {content}\n\n回复 'yes' 确认，其他任意键取消")
 
 
 @gannounce_cmd.got("confirm")
 async def handle_gannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                    confirm: str = ArgPlainText()):
+    gannounce_cmd = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, "gannounce")
+    gannounce_cmd.target = state["group_id"]
     if confirm.strip().lower() != "yes":
         await gannounce_cmd.finish("操作已取消")
 
@@ -498,7 +472,9 @@ gdelannounce_cmd = on_command("gdelannounce", priority=5, block=True)
 @gdelannounce_cmd.handle()
 async def handle_gdelannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
                                   args: Message = CommandArg()):
+    gdelannounce_cmd = ProtectedMatcher(globals()["gdelannounce_cmd"], bot, event, "gdelannounce")
     group_id, text = await select_target(bot, event, gdelannounce_cmd, "gdelannounce", args.extract_plain_text().strip())
+    gdelannounce_cmd.target = group_id
     parts = text.split()
 
     
@@ -517,6 +493,8 @@ async def handle_gdelannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
                       prompt="⚠️ 确认删除此公告？回复 'yes' 确认，其他任意键取消")
 async def handle_gdelannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                       confirm: str = ArgPlainText()):
+    gdelannounce_cmd = ProtectedMatcher(globals()["gdelannounce_cmd"], bot, event, "gdelannounce")
+    gdelannounce_cmd.target = state["group_id"]
     if confirm.strip().lower() != "yes":
         await gdelannounce_cmd.finish("操作已取消")
 
@@ -547,7 +525,9 @@ gaudit_cmd = on_command("gaudit", priority=5, block=True)
 
 @gaudit_cmd.handle()
 async def handle_gaudit(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    gaudit_cmd = ProtectedMatcher(globals()["gaudit_cmd"], bot, event, "gaudit")
     group_id, text = await select_target(bot, event, gaudit_cmd, "gaudit", args.extract_plain_text().strip())
+    gaudit_cmd.target = group_id
 
 
     await gaudit_cmd.send("正在查询审核日志...")

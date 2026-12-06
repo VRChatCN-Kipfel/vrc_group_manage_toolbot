@@ -8,8 +8,8 @@ from nonebot.adapters.onebot.v11 import MessageEvent, GroupMessageEvent, Private
 from nonebot.params import CommandArg
 
 from utils import get_vrc_client, check_vrc_auth_restored
-from services.api_guard import api_guard
-from services.message_utils import format_error, send_long_message
+from services.vrc_adapter import call_vrc
+from services.message_utils import ProtectedMatcher, format_error, send_long_message
 from services.authorization import authorize, resolve_target
 
 
@@ -22,6 +22,7 @@ user_location = on_command("whereis", priority=5)
 
 @group_instances.handle()
 async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    group_instances = ProtectedMatcher(globals()["group_instances"], bot, event, "instances")
     """查询显式目标或默认群；授权范围由 OBLP 上下文节点决定。"""
     text = args.extract_plain_text().strip()
     try:
@@ -41,15 +42,11 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
         await group_instances.finish(err)
         return
 
+    group_instances.target = group_id
     await group_instances.send("正在查询群组实例...")
 
     async def checked_query(api_call, *call_args, **call_kwargs):
-        async def invoke():
-            allowed, message = await authorize(bot, event, "instances", target_group_id=group_id)
-            if not allowed:
-                raise PermissionError(message)
-            return await api_call(*call_args, **call_kwargs)
-        return await api_guard.call_with_retry(invoke)
+        return await call_vrc(bot, event, "instances", group_id, api_call, *call_args, **call_kwargs)
 
     try:
         success, group, err = await checked_query(client.get_group, group_id)
@@ -86,6 +83,7 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
 
 @user_location.handle()
 async def handle_user_location(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    user_location = ProtectedMatcher(globals()["user_location"], bot, event, "whereis")
     """
     查询用户当前位置
     用法: /whereis <user_id>
@@ -109,8 +107,7 @@ async def handle_user_location(bot: Bot, event: MessageEvent, args: Message = Co
     await user_location.send("正在查询用户位置...")
 
     try:
-        success, user, err = await api_guard.call_with_retry(
-            client.get_user, user_id, _endpoint="get_user")
+        success, user, err = await call_vrc(bot, event, "whereis", None, client.get_user, user_id)
         if not success or not user:
             msg = format_error(err or f"无法获取用户信息: {user_id}")
         else:
@@ -124,8 +121,7 @@ async def handle_user_location(bot: Bot, event: MessageEvent, args: Message = Co
                         world_id = location_parts[0]
                         instance_tag = location_parts[1].split("~")[0]
                         instance_id = f"{world_id}:{instance_tag}"
-                        inst_ok, instance, _ = await api_guard.call_with_retry(
-                            client.get_instance, instance_id, _endpoint="get_instance")
+                        inst_ok, instance, _ = await call_vrc(bot, event, "whereis", None, client.get_instance, instance_id)
                         if inst_ok and instance:
                             msg += f"世界: {instance.worldName or '未知'}\n"
                             msg += f"人数: {instance.userCount}/{instance.capacity}\n"
@@ -193,7 +189,10 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
         return
     else:
         result = await client.login(user_id=owner, before_commit=recheck)
-    await vrc_login.finish(auth_message(result))
+    if result.status == "authenticated":
+        await ProtectedMatcher(vrc_login, bot, event, "vrclLogin").finish(auth_message(result))
+    else:
+        await vrc_login.finish(auth_message(result))
 
 
 @vrc_2fa.handle()
@@ -223,7 +222,10 @@ async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandA
             raise PermissionError(message)
     result = await client.verify_2fa(code, user_id=owner, request_id=request_id,
                                      method=method, before_commit=recheck)
-    await vrc_2fa.finish(auth_message(result))
+    if result.status == "authenticated":
+        await ProtectedMatcher(vrc_2fa, bot, event, "2fa").finish(auth_message(result))
+    else:
+        await vrc_2fa.finish(auth_message(result))
 
 
 # 登录状态检查
@@ -232,6 +234,7 @@ vrc_check = on_command("vrcCheck", priority=5)
 
 @vrc_check.handle()
 async def handle_vrc_check(bot: Bot, event: MessageEvent):
+    vrc_check = ProtectedMatcher(globals()["vrc_check"], bot, event, "vrcCheck")
     allowed, error_msg = await authorize(bot, event, "vrcCheck")
     if not allowed:
         await vrc_check.finish(error_msg)
@@ -245,11 +248,11 @@ async def handle_vrc_check(bot: Bot, event: MessageEvent):
     await vrc_check.send("正在检查登录状态...")
     msg: str
     try:
-        user = await client.get_current_user()
-        if user:
+        success, user, error = await call_vrc(bot, event, "vrcCheck", None, client.get_current_user)
+        if success and user:
             msg = f"✅ 已登录 | 用户: {user.displayName}"
         else:
-            msg = "❌ 认证已过期，请使用 #vrclLogin 重新登录"
+            msg = "❌ " + (error or "认证状态未确认，请稍后重试")
     except Exception as e:
         msg = "❌ 检查未完成，请稍后重试"
 

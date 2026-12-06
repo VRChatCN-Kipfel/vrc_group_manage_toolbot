@@ -32,6 +32,13 @@ class AuthResult:
 
 
 @dataclass(frozen=True)
+class SessionSnapshot:
+    generation: int
+    state: str
+    revision: int = 0
+
+
+@dataclass(frozen=True)
 class PendingView:
     request_id: str
     methods: tuple
@@ -66,7 +73,13 @@ class Session:
 
 
 class SessionUnavailable(RuntimeError):
-    pass
+    def __init__(self, error_code, *, retry_after=None, http_status=None, generation=None):
+        safe = {"rate_limited", "network_error", "protocol_error", "persistence_error", "auth_required",
+                "invalid_credentials", "session_changed", "closed", "client_cleanup_failed", "needs_2fa",
+                "unsupported_method", "invalid_lease", "invalid_transport_controls", "unauthenticated"}
+        self.error_code = error_code if error_code in safe else "protocol_error"
+        self.retry_after, self.http_status, self.generation = retry_after, http_status, generation
+        super().__init__(self.error_code)
 
 
 def parse_user(data):
@@ -96,7 +109,9 @@ class AuthSession:
         self.factory = client_factory or (lambda **kwargs: httpx.AsyncClient(**kwargs))
         self.lock = asyncio.Lock()
         self.restore_lock = asyncio.Lock()
-        self.state = "uninitialized"
+        self.changed = asyncio.Event()
+        self.state_revision = 0
+        self._state = "uninitialized"
         self.generation = 0
         self.restore_generation = None
         self.active = None
@@ -109,12 +124,42 @@ class AuthSession:
         self.owned_clients = set()
         self.restore_result = AuthResult("invalid_credentials")
 
+    @property
+    def state(self):
+        return self._state
+
+    @state.setter
+    def state(self, value):
+        if value != self._state:
+            self._state = value
+            self.state_revision += 1
+            self.changed.set()
+
     def _client(self, cookies=None):
         client = self.factory(base_url=self.config.base_url, timeout=self.config.timeout,
                               headers={"User-Agent": "VRChat-Group-Manage-ToolBot/1.0", "Accept": "application/json"},
                               cookies=cookies)
         self.owned_clients.add(client)
         return client
+
+    def inspect_session(self):
+        return SessionSnapshot(self.generation, self.state, self.state_revision)
+
+    async def wait_session_changed(self, observed):
+        if isinstance(observed, int):
+            generation, revision = observed, self.state_revision
+        else:
+            generation, revision = observed.generation, observed.revision
+        while self.generation == generation and self.state_revision == revision and self.state != "closed":
+            self.changed.clear()
+            if self.generation != generation or self.state_revision != revision or self.state == "closed":
+                break
+            await self.changed.wait()
+        return self.inspect_session()
+
+    async def open_ws_handshake(self, lease):
+        # WS auth errors do not invalidate HTTP authentication on their own.
+        return await self.send_once(lease, "GET", "/auth", ws_bootstrap=True)
 
     async def _close_client(self, client):
         try:
@@ -194,6 +239,7 @@ class AuthSession:
                 return (AuthResult("authenticated", self.active.user)
                         if self.state == "authenticated" and self.active else self.restore_result)
             self.state = "restoring"
+            self.changed.set()
             client = None
             try:
                 jar = (scoped_cookie(self.config.auth_cookie, self.config.base_url)
@@ -217,10 +263,12 @@ class AuthSession:
                     if client is not None:
                         self.restoring_jar = clone_jar(client.cookies)
                     self.state = "authenticated" if self.active else "unauthenticated"
+                    self.changed.set()
                     self.restore_generation = self.generation
                     return result
             except (ValueError, TypeError, OSError):
                 self.state = "unauthenticated" if self.state != "closed" else "closed"
+                self.changed.set()
                 self.restore_result = AuthResult("persistence_error")
                 self.restore_generation = self.generation
                 return self.restore_result
@@ -306,6 +354,7 @@ class AuthSession:
                         async with self.lock:
                             if self.active is session:
                                 self.state = "unauthenticated"
+                                self.changed.set()
                                 self.restore_result = restored
                                 self.restoring_jar = clone_jar(session.client.cookies)
                     else:
@@ -378,6 +427,7 @@ class AuthSession:
             self.config.auth_cookie = auth_value(session.client.cookies, self.user_url)
             if result.status != "authenticated":
                 self.state = "unauthenticated"
+                self.changed.set()
                 self.restore_result = result
                 self.restoring_jar = clone_jar(session.client.cookies)
             if snapshot != serialize(session.client.cookies, self.config.base_url):
@@ -386,6 +436,7 @@ class AuthSession:
                 except (OSError, ValueError, TypeError):
                     result = AuthResult("persistence_error")
                     self.state = "unauthenticated"
+                    self.changed.set()
                     self.restore_result = result
             return result
 
@@ -413,6 +464,7 @@ class AuthSession:
             candidate.client = None
             self.config.auth_cookie = auth_value(self.active.client.cookies, self.user_url)
             self.state = "authenticated"
+            self.changed.set()
             candidate.invalid = "cancelled"  # no longer a candidate; ownership transferred
             if old:
                 self.retired.add(old)
@@ -504,7 +556,8 @@ class AuthSession:
         await self.ensure_restored()
         async with self.lock:
             if self.state != "authenticated" or self.active is None:
-                raise SessionUnavailable(self.state)
+                result = self.restore_result
+                raise SessionUnavailable(result.status, retry_after=result.retry_after, generation=self.generation)
             session = self.active
             session.refs += 1
             session.idle.clear()
@@ -518,46 +571,73 @@ class AuthSession:
 
     async def request(self, method, path, **kwargs):
         async with self.lease() as session:
-            before = serialize(session.client.cookies, self.config.base_url)
-            try:
-                response = await session.client.request(method, path, **kwargs)
-            except httpx.RequestError:
-                if method == "GET" and path == "/auth/user":
-                    await self._observe_user(session, AuthResult("network_error"), before)
-                raise
-            if method == "GET" and path == "/auth/user":
-                if response.status_code == 401:
-                    observed = AuthResult("invalid_credentials")
-                elif response.status_code == 429:
-                    observed = AuthResult("rate_limited")
-                elif response.status_code != 200:
-                    observed = AuthResult("protocol_error")
-                else:
-                    try:
-                        observed = parse_user(response.json())
-                    except ValueError:
-                        observed = AuthResult("protocol_error")
-                    if observed.status == "authenticated" and not auth_value(session.client.cookies, self.user_url):
-                        observed = AuthResult("protocol_error")
-                observed = await self._observe_user(session, observed, before)
-                if observed.status != "authenticated":
-                    raise SessionUnavailable(observed.status)
-            async with self.lock:
-                if self.active is session and self.state != "closed":
-                    self.config.auth_cookie = auth_value(session.client.cookies, self.user_url)
-                    if response.status_code == 401 or not self.config.auth_cookie:
-                        self.state = "unauthenticated"
-                        self.restore_result = AuthResult("invalid_credentials")
-                    if before != serialize(session.client.cookies, self.config.base_url):
-                        try:
-                            self.store.save(session.client.cookies)
-                        except (OSError, ValueError, TypeError):
-                            raise SessionUnavailable("persistence_error") from None
+            response = await self.send_once(session, method, path, **kwargs)
             response.raise_for_status()
             return {} if response.status_code == 204 else response.json()
 
+    async def send_once(self, session, method, path, **kwargs):
+        if session.refs <= 0 or session.client not in self.owned_clients:
+            raise SessionUnavailable("invalid_lease")
+        if any(key in kwargs for key in ("auth", "cookies", "headers")):
+            raise SessionUnavailable("invalid_transport_controls")
+        ws_bootstrap = kwargs.pop("ws_bootstrap", False)
+        before = serialize(session.client.cookies, self.config.base_url)
+        try:
+            response = await session.client.request(method, path, **kwargs)
+        except httpx.RequestError:
+            if method == "GET" and path == "/auth/user":
+                await self._observe_user(session, AuthResult("network_error"), before)
+            raise
+        if method == "GET" and path == "/auth/user":
+            if response.status_code == 401:
+                observed = AuthResult("invalid_credentials")
+            elif response.status_code == 429:
+                from email.utils import parsedate_to_datetime
+                from datetime import datetime, timezone
+                import math
+                delay = None
+                try:
+                    value = response.headers.get("retry-after", "")
+                    try:
+                        delay = float(value)
+                    except ValueError:
+                        delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+                    if not math.isfinite(delay) or delay < 0:
+                        delay = None
+                except (ValueError, TypeError, OverflowError):
+                    delay = None
+                observed = AuthResult("rate_limited", retry_after=delay)
+            elif response.status_code != 200:
+                observed = AuthResult("protocol_error")
+            else:
+                try:
+                    observed = parse_user(response.json())
+                except ValueError:
+                    observed = AuthResult("protocol_error")
+                if observed.status == "authenticated" and not auth_value(session.client.cookies, self.user_url):
+                    observed = AuthResult("protocol_error")
+            observed = await self._observe_user(session, observed, before)
+            if observed.status != "authenticated":
+                raise SessionUnavailable(observed.status, retry_after=observed.retry_after,
+                                         http_status=response.status_code, generation=session.generation)
+        async with self.lock:
+            if self.active is session and self.state != "closed":
+                self.config.auth_cookie = auth_value(session.client.cookies, self.user_url)
+                if (response.status_code == 401 and not ws_bootstrap) or not self.config.auth_cookie:
+                    self.state = "unauthenticated"
+                    self.changed.set()
+                    self.restore_result = AuthResult("invalid_credentials")
+                if before != serialize(session.client.cookies, self.config.base_url):
+                    try:
+                        self.store.save(session.client.cookies)
+                    except (OSError, ValueError, TypeError):
+                        raise SessionUnavailable("persistence_error") from None
+        return response
+
+
     async def _close(self):
         self.state = "closed"
+        self.changed.set()
         for candidate in list(self.attempts.values()):
             candidate.invalid = "closed"
         # Restore is serialized so close cannot orphan a restoring client.

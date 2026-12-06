@@ -116,6 +116,10 @@ class EntrypointTests(unittest.TestCase):
         services.__path__ = []
         self.modules["services"] = services
         self.modules["services.scheduler_service"] = None
+        core_adapter = ModuleType("services.vrc_adapter")
+        self.core_close = AsyncMock()
+        core_adapter.close_vrc_core = self.core_close
+        self.modules["services.vrc_adapter"] = core_adapter
         self.patcher = patch.dict(sys.modules, self.modules)
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
@@ -193,6 +197,13 @@ class EntrypointTests(unittest.TestCase):
     def test_shutdown_closes_client(self):
         self.import_bot()
         asyncio.run(self.shutdown_hooks[0]())
+        self.client.close.assert_awaited_once()
+        self.core_close.assert_awaited_once()
+        self.core_close.reset_mock()
+        self.client.close.reset_mock()
+        self.core_close.side_effect = RuntimeError("core close failed")
+        with self.assertRaisesRegex(RuntimeError, "core close failed"):
+            asyncio.run(self.shutdown_hooks[0]())
         self.client.close.assert_awaited_once()
 
     def test_shutdown_does_not_hide_client_close_error(self):

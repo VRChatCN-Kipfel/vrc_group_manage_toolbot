@@ -9,10 +9,10 @@ from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
 
 from utils import get_vrc_client, check_vrc_auth
-from services.api_guard import api_guard
+from services.vrc_adapter import call_vrc
 from services.authorization import authorize
 from services.user_binding import user_binding_store, BindingRecord
-from services.message_utils import format_success, format_error, send_long_message
+from services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
 from services.global_config import global_config
 
 
@@ -39,10 +39,12 @@ bind_cmd = on_command("bind", priority=5, block=True)
 
 @bind_cmd.handle()
 async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
+    bind_cmd = ProtectedMatcher(globals()["bind_cmd"], bot, event, "bind")
     text = args.extract_plain_text().strip()
     raw_msg = event.get_message()
 
     if text.startswith("force"):
+        bind_cmd.action = "bind_force"
         # 强制绑定使用独立运行时节点，不依赖本地管理员名单
         allowed, error_msg = await authorize(bot, event, "bind_force")
         if not allowed:
@@ -63,9 +65,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         if err:
             await bind_cmd.finish(err)
             return
-        success, user, error = await api_guard.call_with_retry(
-            client.get_user, vrc_id, _endpoint="get_user",
-        )
+        success, user, error = await call_vrc(bot, event, "bind_force", None, client.get_user, vrc_id)
         if not success or not user:
             await bind_cmd.finish(format_error(
                 f"找不到 VRChat 用户: {vrc_id}",
@@ -106,9 +106,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         ))
 
     client = get_vrc_client()
-    success, user, error = await api_guard.call_with_retry(
-        client.get_user, vrc_id, _endpoint="get_user",
-    )
+    success, user, error = await call_vrc(bot, event, "bind", None, client.get_user, vrc_id)
     if not success or not user:
         await bind_cmd.finish(format_error(
             f"找不到 VRChat 用户: {vrc_id}",
@@ -152,6 +150,7 @@ confirm_cmd = on_command("confirm", priority=5, block=True)
 @confirm_cmd.handle()
 async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     # 检查权限
+    confirm_cmd = ProtectedMatcher(globals()["confirm_cmd"], bot, event, "confirm")
     allowed, error_msg = await authorize(bot, event, "confirm")
     if not allowed:
         await confirm_cmd.finish(error_msg)
@@ -180,9 +179,7 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     await confirm_cmd.send("正在验证 Bio...")
 
     client = get_vrc_client()
-    success, user, error = await api_guard.call_with_retry(
-        client.get_user, pending.vrc_user_id, _endpoint="get_user",
-    )
+    success, user, error = await call_vrc(bot, event, "confirm", None, client.get_user, pending.vrc_user_id)
     if not success or not user:
         await confirm_cmd.finish(format_error(
             "无法获取 VRChat 用户信息",
@@ -225,6 +222,7 @@ unbind_cmd = on_command("unbind", priority=5, block=True)
 @unbind_cmd.handle()
 async def handle_unbind_pre(bot: Bot, event: GroupMessageEvent, state: T_State):
     # 检查权限
+    unbind_cmd = ProtectedMatcher(globals()["unbind_cmd"], bot, event, "unbind")
     allowed, error_msg = await authorize(bot, event, "unbind")
     if not allowed:
         await unbind_cmd.finish(error_msg)
@@ -244,6 +242,7 @@ async def handle_unbind_pre(bot: Bot, event: GroupMessageEvent, state: T_State):
 @unbind_cmd.got("confirm")
 async def handle_unbind_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
                                 confirm: str = ArgPlainText()):
+    unbind_cmd = ProtectedMatcher(globals()["unbind_cmd"], bot, event, "unbind")
     if confirm.strip().lower() != "yes":
         await unbind_cmd.finish("操作已取消")
 
@@ -265,6 +264,7 @@ bindinfo_cmd = on_command("bindinfo", priority=5, block=True)
 @bindinfo_cmd.handle()
 async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
     # 检查权限
+    bindinfo_cmd = ProtectedMatcher(globals()["bindinfo_cmd"], bot, event, "bindinfo")
     allowed, error_msg = await authorize(bot, event, "bindinfo")
     if not allowed:
         await bindinfo_cmd.finish(error_msg)
@@ -305,6 +305,7 @@ whois_cmd = on_command("whois", priority=5, block=True)
 @whois_cmd.handle()
 async def handle_whois(bot: Bot, event: GroupMessageEvent):
     # 检查权限
+    whois_cmd = ProtectedMatcher(globals()["whois_cmd"], bot, event, "whois")
     allowed, error_msg = await authorize(bot, event, "whois")
     if not allowed:
         await whois_cmd.finish(error_msg)
@@ -325,9 +326,7 @@ async def handle_whois(bot: Bot, event: GroupMessageEvent):
     await whois_cmd.send(f"正在查询 {binding.vrc_display_name} 的状态...")
 
     client = get_vrc_client()
-    success, user, error = await api_guard.call_with_retry(
-        client.get_user, binding.vrc_user_id, _endpoint="get_user",
-    )
+    success, user, error = await call_vrc(bot, event, "whois", None, client.get_user, binding.vrc_user_id)
 
     if not success or not user:
         await whois_cmd.finish(format_error(error or "无法获取用户信息"))
@@ -346,9 +345,7 @@ async def handle_whois(bot: Bot, event: GroupMessageEvent):
                 instance_tag = location_parts[1].split("~")[0]
                 instance_id = f"{world_id}:{instance_tag}"
 
-                inst_success, instance, _ = await api_guard.call_with_retry(
-                    client.get_instance, instance_id, _endpoint="get_instance",
-                )
+                inst_success, instance, _ = await call_vrc(bot, event, "whois", None, client.get_instance, instance_id)
                 if inst_success and instance:
                     msg += f"世界: {instance.worldName or '未知'}\n"
                     msg += f"人数: {instance.userCount}/{instance.capacity}\n"

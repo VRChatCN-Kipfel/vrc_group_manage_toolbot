@@ -702,22 +702,37 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         utils.get_vrc_client = lambda: SimpleNamespace(pending=auth.pending, verify_2fa=verify)
         utils.check_vrc_auth_restored = AsyncMock()
         services = ModuleType("services"); services.__path__ = []
-        guard = ModuleType("services.api_guard"); guard.api_guard = object()
+        guard = ModuleType("services.vrc_adapter"); guard.call_vrc = AsyncMock()
         messages = ModuleType("services.message_utils")
         messages.format_error = lambda x: x
         messages.send_long_message = AsyncMock()
+        messages.ProtectedMatcher = lambda matcher, *a, **k: matcher
         authorization = ModuleType("services.authorization")
         authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked"), (True, ""), (False, "revoked")])
         authorization.resolve_target = lambda *a: None
         with patch.dict(sys.modules, {"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
                         "nonebot.params": params, "utils": utils, "services": services,
-                        "services.api_guard": guard, "services.message_utils": messages,
+                        "services.vrc_adapter": guard, "services.message_utils": messages,
                         "services.authorization": authorization}):
             spec = importlib.util.spec_from_file_location("offline_group_manager", ROOT / "plugins/group_manager.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             await module.handle_vrc_2fa(object(), SimpleNamespace(user_id=42),
                     SimpleNamespace(extract_plain_text=lambda: pending.request_id + " totp 123456"))
+            # vrcCheck must preserve non-authentication failures and withheld results.
+            status_client = SimpleNamespace(ensure_restored=AsyncMock(return_value=self.auth_module.AuthResult("authenticated")),
+                                            get_current_user=AsyncMock())
+            module.get_vrc_client = lambda: status_client
+            for failure in ("network_error", "rate_limited", "protocol_error", "结果发送前授权未通过，业务结果未公开"):
+                authorization.authorize = AsyncMock(return_value=(True, ""))
+                module.authorize = authorization.authorize
+                guard.call_vrc = AsyncMock(return_value=(False, None, failure))
+                module.call_vrc = guard.call_vrc
+                await module.handle_vrc_check(object(), SimpleNamespace(user_id=42))
+                self.assertIn(failure, matcher.finish.call_args.args[0])
+                self.assertNotIn("已过期", matcher.finish.call_args.args[0])
+            module.authorize = checked_authorization = AsyncMock(side_effect=[(True, ""), (False, "revoked")])
+            module.get_vrc_client = lambda: SimpleNamespace(pending=auth.pending, verify_2fa=verify)
             # Same full handler must safely render a candidate cleanup failure.
             auth2, pending2 = await self.challenge()
             failed_client = auth2.attempts["42"].client
@@ -737,10 +752,277 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(self.auth_module.SessionUnavailable, "^client_cleanup_failed$"):
                 await auth.close()
             self.sessions.remove(auth)
-        self.assertEqual(authorization.authorize.await_count, 4)
+        self.assertEqual(checked_authorization.await_count, 2)
         self.assertIn("提交前授权未通过", matcher.finish.call_args_list[0].args[0])
         self.assertNotIn("123456", matcher.finish.call_args.args[0])
         self.assertIsNone(auth.active)
+
+    async def test_production_core_adapter_single_lease_registry_and_no_bypass(self):
+        import importlib.util
+        package = ModuleType("services"); package.__path__ = [str(ROOT / "services")]
+        utils = ModuleType("utils"); utils.__path__ = []
+        vrc = ModuleType("utils.VRC"); vrc.__path__ = []
+        models = sys.modules["offline_vrc.vrc_models"]
+        authorization = ModuleType("services.authorization")
+        checks = []
+        async def checked(bot, event, action, **kwargs):
+            checks.append((event.group_id, action, kwargs))
+            return True, ""
+        authorization.authorize = checked
+        seen = []
+        route_response = [None]
+        inflight = [False]
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def transport(req):
+            seen.append(req)
+            if inflight[0] and req.method == "POST":
+                entered.set()
+                await release.wait()
+            if route_response[0] is not None and not req.url.path.endswith("/auth/user"):
+                import httpx
+                return httpx.Response(200, json=route_response[0])
+            if req.url.path.endswith("/auth/user"):
+                return self.response(self.user())
+            if req.method == "DELETE":
+                return self.response({"success": {"message": "deleted", "status_code": 200}})
+            if req.url.path.endswith("/invites"):
+                return self.response({"success": {"message": "invited", "status_code": 200}})
+            return self.response(self.user())
+        auth = self.make(transport, cookie="synthetic")
+        facade = SimpleNamespace(auth=auth, send_once=auth.send_once)
+        # The compatibility label must belong to this exact facade, but is not run.
+        class Label:
+            __self__ = facade
+            __name__ = "get_user"
+            async def __call__(self, *args):
+                raise AssertionError("arbitrary callable dispatched")
+        utils.get_vrc_client = lambda: facade
+        with patch.dict(sys.modules, {"services": package, "services.authorization": authorization,
+                        "utils": utils, "utils.VRC": vrc, "utils.VRC.vrc_models": models}):
+            spec = importlib.util.spec_from_file_location("services.vrc_adapter", ROOT / "services/vrc_adapter.py")
+            adapter = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = adapter
+            spec.loader.exec_module(adapter)
+            adapter._core = adapter.build_core(facade, checked)
+            adapter._core.limits = __import__("dataclasses").replace(adapter._core.limits, min_interval=.001)
+            bot, event = SimpleNamespace(self_id=1), SimpleNamespace(user_id=42, group_id=7)
+            ok, user, error = await adapter.call_vrc(bot, event, "bind", None, Label(), "usr_test-123")
+            self.assertTrue(ok); self.assertEqual(user.id, "usr_test-123")
+            self.assertEqual(auth.active.refs, 0)
+            self.assertTrue(all(group == 7 for group, _, _ in checks))
+            self.assertEqual(len(checks), 2)  # execution and delivery are fresh
+            result = await adapter.call_vrc(bot, event, "grole", "grp_test", "update_member_role", "grp_test", "usr_test", [])
+            self.assertFalse(result[0])
+            proof = adapter.prepare_confirmation(bot, event, "gkick", "grp_test", "kick_user_from_group", "grp_test", "usr_test")
+            self.assertFalse((await adapter.call_vrc(bot, event, "gkick", "grp_test", "kick_user_from_group", "grp_test", "usr_test"))[0])
+            ok, _, error = await adapter.call_vrc(bot, event, "gkick", "grp_test", "kick_user_from_group", "grp_test", "usr_test", _confirmation=proof)
+            self.assertTrue(ok)
+            self.assertEqual(seen[-1].url.path, "/api/1/groups/grp_test/members/usr_test")
+            self.assertEqual(seen[-1].method, "DELETE")
+            ok, _, error = await adapter.call_vrc(bot, event, "ginvite", "grp_test", "invite_user_to_group", "grp_test", "usr_test")
+            self.assertTrue(ok)
+            self.assertEqual(seen[-1].url.path, "/api/1/groups/grp_test/invites")
+            self.assertFalse((await adapter.call_vrc(bot, event, "gdelannounce", "grp_test", "delete_group_announcement", "grp_test", "id"))[0])
+            import json
+            for action, decision in (("gaccept", "accept"), ("greject", "reject")):
+                checks_before = len(checks)
+                ok, _, error = await adapter.call_vrc(bot, event, action, "grp_test", "respond_join_request", "grp_test", "usr_test", decision)
+                self.assertTrue(ok, error)
+                self.assertEqual(seen[-1].method, "PUT")
+                self.assertEqual(seen[-1].url.path, "/api/1/groups/grp_test/requests/usr_test")
+                self.assertEqual(json.loads(seen[-1].content), {"action": decision})
+                self.assertEqual([entry[1] for entry in checks[checks_before:]], [action, action])
+                denied = adapter._core.submit(adapter.CoreRequest(adapter._core.source(bot, event),
+                    action + "__" + ("respond_join_request" if decision == "accept" else "reject_join_request"),
+                    "grp_test", {"group_id": "grp_test", "user_id": "usr_test", "decision": decision, "action": "gkick"}))
+                self.assertFalse(denied.accepted)
+            matrix = [
+                ("gban", "ban_user_from_group", ("grp_test", "usr_test"), "/bans", {"id": "member", "groupId": "grp_test", "userId": "usr_test"}),
+                ("gunban", "unban_user_from_group", ("grp_test", "usr_test"), "/bans/usr_test", {"id": "member", "groupId": "grp_test", "userId": "usr_test"}),
+                ("gannounce", "create_group_announcement", ("grp_test", "title", "body"), "/announcement", {"id": "ann", "title": "title", "text": "body"}),
+                ("gaudit", "get_group_audit_logs", ("grp_test", 20), "/auditLogs", {"results": [], "hasNext": False, "totalCount": 0}),
+                ("instances", "get_group_instances", ("grp_test",), "/instances", []),
+                ("gmembers", "get_group_members", ("grp_test", 20, 0), "/members", []),
+            ]
+            for action, operation, args, suffix, data in matrix:
+                route_response[0] = data
+                proof = adapter.prepare_confirmation(bot, event, action, "grp_test", operation, *args) if action == "gban" else None
+                ok, _, error = await adapter.call_vrc(bot, event, action, "grp_test", operation, *args, _confirmation=proof)
+                self.assertTrue(ok, (operation, error))
+                self.assertEqual(seen[-1].url.path, "/api/1/groups/grp_test" + suffix)
+                if operation == "get_group_instances": self.assertFalse(seen[-1].url.query)
+            route_response[0] = None
+            # Run the actual pre/got bodies against production adapter and proof store.
+            import ast
+            tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
+            functions = [n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name in {"handle_gkick_pre", "handle_gkick_confirm"}]
+            for f in functions: f.decorator_list = []
+            class Finished(Exception): pass
+            async def finish(message=None): raise Finished(message)
+            matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock(side_effect=finish))
+            async def target(*a): return "grp_test", "usr_test"
+            async def authorized(b, e, action, g, operation, *args, **kwargs):
+                return await adapter.call_vrc(b, e, action, g, operation, *args, **kwargs)
+            facade.kick_user_from_group = "kick_user_from_group"
+            message_module = sys.modules["services.message_utils"]
+            env = {"Bot": object, "MessageEvent": object, "T_State": dict, "Message": object,
+                   "CommandArg": lambda: None, "ArgPlainText": lambda: None,
+                   "ProtectedMatcher": message_module.ProtectedMatcher, "gkick_cmd": matcher,
+                   "select_target": target, "prepare_confirmation": adapter.prepare_confirmation,
+                   "authorize": checked, "require_auth": AsyncMock(), "get_vrc_client": lambda: facade,
+                   "call_authorized": authorized, "format_success": lambda x: x, "format_error": lambda x, *a: x}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), "pre-got", "exec"), env)
+            for change in ("expired", "actor", "params", "none"):
+                state = {}
+                await env["handle_gkick_pre"](bot, event, state, SimpleNamespace(extract_plain_text=lambda: "grp_test usr_test"))
+                proof = state["confirmation_proof"]
+                other_event = event
+                if change == "expired":
+                    state["confirmation_proof"] = __import__("dataclasses").replace(proof, request=__import__("dataclasses").replace(proof.request, deadline=adapter._core.clock()-1))
+                if change == "actor": other_event = SimpleNamespace(user_id=99, group_id=7)
+                if change == "params": state["user_id"] = "usr_changed"
+                if change == "none": state.pop("confirmation_proof")
+                count = len(seen)
+                with self.assertRaises(Finished):
+                    await env["handle_gkick_confirm"](bot, other_event, state, "yes")
+                self.assertEqual(len(seen), count)
+            guard_spec = importlib.util.spec_from_file_location("services.api_guard", ROOT / "services/api_guard.py")
+            guard = importlib.util.module_from_spec(guard_spec); guard_spec.loader.exec_module(guard)
+            before = len(seen)
+            self.assertFalse((await guard.api_guard.call_with_retry(Label(), "usr_test", _cache_key="secret"))[0])
+            self.assertEqual(len(seen), before)
+            # Full real Session -> adapter/Core classification, no exception text parsing.
+            import httpx
+            for response, expected in ((httpx.Response(429, headers={"retry-after": "10"}), "rate_limited"),
+                                       (httpx.Response(401), "auth_required"),
+                                       (httpx.Response(200, json={"id": "bad"}), "protocol_error")):
+                async def single(method, path, **kwargs): return response
+                with patch.object(auth.active.client, "request", side_effect=single):
+                    ok, _, error = await adapter.call_vrc(bot, event, "vrcCheck", None, "get_current_user")
+                self.assertFalse(ok)
+                self.assertIn(expected, error)
+                await auth.begin_cookie_login("repair", "saved-again")
+            old = auth.active.client
+            inflight[0] = True
+            write = asyncio.create_task(adapter.call_vrc(bot, event, "ginvite", "grp_test", "invite_user_to_group", "grp_test", "usr_test"))
+            await entered.wait()
+            switched = await auth.begin_cookie_login("other", "new-synthetic")
+            self.assertEqual(switched.status, "authenticated")
+            self.assertFalse(old.is_closed)
+            closing = asyncio.create_task(adapter.close_vrc_core())
+            await asyncio.sleep(0)
+            self.assertFalse(closing.done())
+            release.set()
+            self.assertFalse((await write)[0])  # shutdown withholds, but execution remains confirmed
+            self.assertEqual(next(reversed(adapter._core.receipts.values()))[2]["status"], "succeeded")
+            await closing
+            self.assertEqual(auth.active.refs, 0)
+            self.assertFalse(auth.active.client.is_closed)
+            await auth.close()
+            self.assertTrue(old.is_closed)
+        for filename in ("group_admin.py", "group_manager.py", "user_bind.py"):
+            source = (ROOT / "plugins" / filename).read_text(encoding="utf-8")
+            self.assertNotIn("api_guard.call_with_retry", source)
+            self.assertIn("call_vrc", source)
+
+    async def test_protected_handler_payload_and_multichunk_revocation(self):
+        import importlib.util
+        services = ModuleType("services"); services.__path__ = []
+        authorization = ModuleType("services.authorization")
+        authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked")])
+        with patch.dict(sys.modules, {"services": services, "services.authorization": authorization}):
+            spec = importlib.util.spec_from_file_location("services.message_utils", ROOT / "services/message_utils.py")
+            messages = importlib.util.module_from_spec(spec); spec.loader.exec_module(messages)
+            matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+            protected = messages.ProtectedMatcher(matcher, object(), SimpleNamespace(user_id=42, group_id=7), "whereis")
+            await messages.send_long_message(protected, "FIRST-SENTINEL" + "x" * 3800 + "SECOND-PRIVATE-SENTINEL")
+            self.assertEqual(matcher.send.await_count, 1)
+            self.assertEqual(matcher.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+            self.assertNotIn("SECOND-PRIVATE", matcher.finish.call_args.args[0])
+            for stop in (False, True):
+                lifecycle = messages.DeliveryLifecycle(max_pending=1, timeout=.01)
+                entered = asyncio.Event()
+                async def hang(*a, **k):
+                    entered.set()
+                    await asyncio.Event().wait()
+                authorization.authorize = hang
+                target = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+                guarded = messages.ProtectedMatcher(target, object(), SimpleNamespace(user_id=42), "whereis", lifecycle=lifecycle)
+                sending = asyncio.create_task(guarded.finish("PRIVATE-SENTINEL"))
+                await entered.wait()
+                self.assertEqual(len(lifecycle.tasks), 1)
+                if stop:
+                    await lifecycle.close()
+                await asyncio.wait_for(sending, .2)
+                self.assertFalse(lifecycle.tasks)
+                self.assertNotIn("PRIVATE-SENTINEL", str(target.finish.call_args_list))
+                if stop:
+                    target.finish.assert_not_awaited()
+                    await guarded.finish("POST-STOP-SENTINEL")
+                    target.finish.assert_not_awaited()
+                else:
+                    self.assertEqual(target.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+                    await lifecycle.close()
+            import ast
+            tree = ast.parse((ROOT / "plugins/group_manager.py").read_text(encoding="utf-8"))
+            function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "handle_user_location")
+            function.decorator_list = []
+            matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+            user = SimpleNamespace(displayName="PRIVATE-NAME-SENTINEL", status="online", location="wrld_test:1")
+            calls = [0]
+            async def call(*a, **k):
+                calls[0] += 1
+                if calls[0] == 1: return True, user, None
+                authorization.authorize = AsyncMock(return_value=(False, "revoked"))
+                return False, None, "withheld"
+            env = {"ProtectedMatcher": messages.ProtectedMatcher, "user_location": matcher,
+                   "Bot": object, "MessageEvent": object, "Message": object, "CommandArg": lambda: None,
+                   "authorize": AsyncMock(return_value=(True, "")), "get_vrc_client": lambda: SimpleNamespace(get_user=object(), get_instance=object()),
+                   "check_vrc_auth_restored": AsyncMock(return_value=None), "call_vrc": call,
+                   "send_long_message": messages.send_long_message, "format_error": lambda x: x,
+                   "logger": SimpleNamespace(error=lambda x: None)}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), "actual-handler", "exec"), env)
+            authorization.authorize = AsyncMock(return_value=(True, ""))
+            await env["handle_user_location"](object(), SimpleNamespace(user_id=42, group_id=7),
+                       SimpleNamespace(extract_plain_text=lambda: "usr_test"))
+            self.assertNotIn("PRIVATE-NAME", str(matcher.finish.call_args))
+            self.assertEqual(matcher.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+
+    async def test_session_revision_wait_and_typed_single_send_faults(self):
+        def handler(req):
+            return self.response(self.user()) if req.headers.get("cookie") else self.response(status=401)
+        auth = self.make(handler)
+        snapshot = auth.inspect_session()
+        waits = [asyncio.create_task(auth.wait_session_changed(snapshot)) for _ in range(2)]
+        await asyncio.sleep(0)
+        self.assertTrue(all(not task.done() for task in waits))
+        await auth.ensure_restored()
+        results = await asyncio.gather(*waits)
+        self.assertTrue(all(result.revision > snapshot.revision for result in results))
+        snapshot = auth.inspect_session()
+        wait = asyncio.create_task(auth.wait_session_changed(snapshot))
+        await asyncio.sleep(0); self.assertFalse(wait.done())
+        await auth.begin_cookie_login("42", "saved")
+        self.assertEqual((await wait).state, "authenticated")
+        old = snapshot
+        self.assertNotEqual(await auth.wait_session_changed(old), old)  # prior change not lost
+        snapshot = auth.inspect_session()
+        wait = asyncio.create_task(auth.wait_session_changed(snapshot))
+        await auth.close()
+        self.assertEqual((await wait).state, "closed")
+        for status, code, data in ((429, "rate_limited", self.user()), (401, "invalid_credentials", self.user()),
+                                   (200, "protocol_error", {"id": "bad", "displayName": ""})):
+            changed = [False]
+            def transport(req):
+                return self.response(data if changed[0] else self.user(), status=status if changed[0] else 200)
+            other = self.make(transport, cookie="saved")
+            await other.ensure_restored(); changed[0] = True
+            async with other.lease() as lease:
+                with self.assertRaises(self.auth_module.SessionUnavailable) as caught:
+                    await other.send_once(lease, "GET", "/auth/user")
+            self.assertEqual(caught.exception.error_code, code)
+            self.assertEqual(caught.exception.http_status, status)
+            self.assertNotIn("saved", repr(caught.exception))
 
 
 if __name__ == "__main__":

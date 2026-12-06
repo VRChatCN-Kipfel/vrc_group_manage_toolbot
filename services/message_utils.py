@@ -1,14 +1,25 @@
 from typing import TYPE_CHECKING
+import asyncio
+import math
 
 if TYPE_CHECKING:
     from nonebot.matcher import Matcher
+
+
+def core_error(result):
+    if result.delivery_status == "withheld":
+        return "结果发送前授权未通过，业务结果未公开"
+    if result.status == "outcome_unknown":
+        return "请求可能已执行，结果未知；请核对，勿重复提交"
+    return "VRChat 操作未完成：" + (result.safe_error_code or result.status)
+
 
 MAX_MESSAGE_LENGTH = 3800
 
 
 async def send_long_message(matcher: "Matcher", text: str):
     for i in range(0, len(text), MAX_MESSAGE_LENGTH):
-        chunk = text[i : i + MAX_MESSAGE_LENGTH]
+        chunk = text[i:i + MAX_MESSAGE_LENGTH]
         if i + MAX_MESSAGE_LENGTH >= len(text):
             await matcher.finish(chunk)
         else:
@@ -27,7 +38,94 @@ def format_error(reason: str, hint: str = "") -> str:
 
 
 def format_query_result(title: str, content: str) -> str:
-    return f"""【{title}】
-{'─' * 20}
-{content}
-{'─' * 20}"""
+    return f"【{title}】\n{'─' * 20}\n{content}\n{'─' * 20}"
+
+
+class DeliveryLifecycle:
+    """Bound final authorization AND send work; stop rejects and gathers all tasks."""
+    def __init__(self, max_pending=128, timeout=10):
+        if type(max_pending) is not int or max_pending <= 0 or not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("invalid delivery limits")
+        self.max_pending, self.timeout = max_pending, timeout
+        self.tasks = set()
+        self.closed = False
+        self.close_task = None
+
+    async def dispatch(self, protected, method, message):
+        if self.closed:
+            return False  # no transport calls after stop, including withheld text
+        if len(self.tasks) >= self.max_pending:
+            return False
+        async def run():
+            try:
+                allowed = await asyncio.wait_for(protected._allowed(), self.timeout)
+            except asyncio.TimeoutError:
+                allowed = False
+            if self.closed:
+                return False
+            if not allowed:
+                await asyncio.wait_for(protected.matcher.finish("结果发送前授权未通过，业务结果未公开"), self.timeout)
+                return False
+            # No intervening await between stop check and invoking the transport.
+            await asyncio.wait_for(getattr(protected.matcher, method)(message), self.timeout)
+            return True
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if self.closed:
+                return False
+            raise
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.tasks.discard(task)
+
+    async def _close(self):
+        self.closed = True
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.tasks.difference_update(tasks)
+
+    async def close(self):
+        # Mark synchronously before scheduling so no new send wins a stop gap.
+        self.closed = True
+        if self.close_task is None:
+            self.close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self.close_task)
+
+
+delivery_lifecycle = DeliveryLifecycle()
+
+
+async def close_deliveries():
+    await delivery_lifecycle.close()
+
+
+class ProtectedMatcher:
+    def __init__(self, matcher, bot, event, action, target=None, *, lifecycle=None):
+        self.matcher, self.bot, self.event = matcher, bot, event
+        self.action, self.target = action, target
+        self.lifecycle = lifecycle if lifecycle is not None else delivery_lifecycle
+
+    async def _allowed(self):
+        from .authorization import authorize
+        try:
+            allowed, _ = await authorize(self.bot, self.event, self.action,
+                target_group_id=self.target, expected_group_id=self.target)
+            return allowed is True
+        except Exception:
+            return False
+
+    async def send(self, message):
+        return await self.lifecycle.dispatch(self, "send", message)
+
+    async def finish(self, message=None):
+        return await self.lifecycle.dispatch(self, "finish", message)

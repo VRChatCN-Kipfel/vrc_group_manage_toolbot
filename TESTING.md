@@ -16,9 +16,17 @@ Windows 上可直接使用项目虚拟环境：
 
 这组测试校验 TOML、真实 NoneBot 配置解析器、库插件依赖声明，以及命令行/ASGI 入口的初始化顺序、插件失败中止和客户端关闭。入口测试替换框架、服务器及业务模块；配置解析测试替换插件加载边界。不会读取 `.env`、访问真实运行数据、启动服务器、启动调度器或请求 VRChat。
 
-## 第一阶段当前离线证据
+## 当前Core阶段离线证据
 
-当前集中矩阵为36项：8项授权、16项认证会话、12项启动。测试通过只证明模拟协议及本地状态控制，不等于全量集成或真实VRChat认证可用。认证HTTP全部使用MockTransport及 `example.invalid`；磁盘仅在 `D:/.cache` 的隔离临时目录写入虚构材料。未读取真实凭据、未启动Bot/Java/QQ/VRChat服务。
+完整集中矩阵为45项（含先前认证/授权/启动回归）。Core公共端口独立复审45项通过（2.358秒），迁移接线最终复审45项通过（19.858秒），队长45项通过（13.963秒），退出码均0；主机负载下asyncio慢任务诊断和Pydantic弃用警告非失败。最终集成再执行完整命令及diff检查，结果见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)。
+
+证据包括队列满/来源取消、参数冻结及canonical、等待/重试后撤权、同租约换代、READ有限重试/Retry-After、WRITE未知不重放、内存安全回执、实际literal登记路由/schema、申请decision和授权action隔离、旧不支持接口拒绝；原pre/got缺证明/过期/来源/参数变化零发送，实际whereis累积旧数据撤权不公开，长消息逐块授权；交付任务/最终发送timeout和stop收齐，真实AuthSession写旧lease换代及Core→HTTP停机；类型化握手401/403/429、完整revision快照冷启动/未认证等待与close唤醒。
+
+网络仅MockTransport/example.invalid或注入SessionPort，磁盘仅D:/.cache隔离虚构材料。没有真实Bot/Java/QQ/VRChat请求或运行凭据访问，不证明远端额度、长期负载、实际WS socket及全平台部署；WS/短码/角色/分页后续分别审批测试。内存回执有容量及TTL，不是磁盘持久化。早期42项通过曾漏掉申请参数冲突与交付生命周期，不能代替最终修复审查。
+
+## 第一阶段历史离线证据（认证提交2864f71）
+
+认证阶段当时集中矩阵为36项：8项授权、16项认证会话、12项启动。测试通过只证明模拟协议及本地状态控制，不等于全量集成或真实VRChat认证可用。认证HTTP全部使用MockTransport及 `example.invalid`；磁盘仅在 `D:/.cache` 的隔离临时目录写入虚构材料。未读取真实凭据、未启动Bot/Java/QQ/VRChat服务。
 
 独立第三轮复审36项通过（5.217秒），队长验收36项通过（4.343秒），均退出0；最终交付再执行完整命令及 `git diff --check`，结果见 [交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。Pydantic旧式class Config弃用警告仍存在，非测试失败，本阶段未处理。
 

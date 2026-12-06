@@ -14,7 +14,12 @@ driver.register_adapter(Adapter)
 async def _shutdown():
     from utils import get_vrc_client
 
-    await get_vrc_client().close()
+    from services.vrc_adapter import close_vrc_core
+
+    try:
+        await close_vrc_core()
+    finally:
+        await get_vrc_client().close()
 
 
 nonebot.load_from_toml("pyproject.toml")

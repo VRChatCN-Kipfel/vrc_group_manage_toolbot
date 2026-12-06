@@ -56,6 +56,9 @@ class VRCClient:
     async def _request(self, method: str, path: str, **kwargs):
         return await self.auth.request(method, path, **kwargs)
 
+    async def send_once(self, lease, method, path, **kwargs):
+        return await self.auth.send_once(lease, method, path, **kwargs)
+
     async def close(self):
         await self.auth.close()
 

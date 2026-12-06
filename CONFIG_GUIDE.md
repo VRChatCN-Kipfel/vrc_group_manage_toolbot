@@ -111,7 +111,21 @@ OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。grou
 - 验证必须HTTP200且 `verified` 严格为true；同候选jar最终GET确认用户，不要求新Set-Cookie或设备记忆Cookie。提交时fresh授权后再次检查ID、期限、generation；保存失败保留旧磁盘及共享会话。
 - 共享会话换代后，旧client等最后一个在途租约退出才关闭。退出程序等待资源清理，不等于远端登出；关闭故障只暴露安全分类，失败资源仍由会话管理器持有并在关闭收尾时重试。
 
-完整API及离线证据见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段未启动真实Bot、Java、QQ或VRChat服务，未验收真实认证；请勿因离线通过直接部署。Core、WS及后续命令扩展不在本次交付范围。
+完整API及离线证据见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段未启动真实Bot、Java、QQ或VRChat服务，未验收真实认证；请勿因离线通过直接部署。此前认证阶段不含Core；当前Core阶段已另行离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)。WS及后续命令扩展仍需独立阶段验收。
+
+## Core排队、确认和结果发送
+
+现有OneBot远端业务请求使用真实bot/event来源及固定operation/action登记，canonical目标入队后不重新解析默认映射。每次尝试在等待结束、取得会话租约后fresh授权，并同步复核取消、期限、generation；执行结果交付和最终消息每段也再次授权。业务授权不缓存，Cookie会话不授予业务节点。
+
+Core本地默认：pending32、同bot/actor/来源4、payload16KiB、结果256KiB/1000项、内存回执128条/300秒、事件128条；单尝试30秒、期限120秒、最小间隔1.5秒、READ最多3次、回退上限30秒。不得设0表示无限。修改需在内部构造Limits，不是新的环境变量承诺；旧ApiGuard参数仅兼容标签，缓存和双重重试已禁用。
+
+WRITE未知结果不自动重放，请先人工核对。READ有限重试尊重有效Retry-After；等待超过deadline返回过期。回执不持久化、不跨重启，inspect仅原bot/actor/来源可查受控元数据，取消仅匹配同来源。发送后取消仍可能成功或未知，不能当远端回滚。
+
+kick/ban在最初目标提示前固定来源、操作、canonical、参数摘要及120秒以内的原期限，yes只消费原证明；缺证明、换操作者、改参数、过期均不发送。公告保留现有确认策略，但旧创建实际替换当前公告；旧整表角色设置和按ID删公告安全停用。
+
+最终发送生命周期默认128任务，授权和transport各10秒预算。超时只发安全withheld提示或停止发送，不公开旧payload；停机先停止并收齐最终发送，再Core，最后HTTP（即使Core关闭失败也finally清理HTTP）。关闭不是远端logout，内存回执不是持久化审计日志。
+
+完整开发接口和后续分支隔离见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；本轮不启动真实服务，不构成部署验收。
 
 ## 测试与上线界限
 
