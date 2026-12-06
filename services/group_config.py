@@ -1,107 +1,58 @@
+"""业务配置只保存开关和群绑定；授权由 LuckPerms 节点计算。"""
+
 import json
+import os
 from typing import Optional, Dict
 
 from pydantic import BaseModel, Field
-from nonebot import logger
 from nonebot_plugin_localstore import get_data_dir
-from .permission import PermissionLevel
 
 
-# 定义所有可用的命令及其默认配置
+# 保留历史功能启用默认值，不把历史 permission 等级翻译成授权。
 COMMAND_DEFAULTS = {
-    # 系统/认证模块
-    "vrclLogin": {"enabled": True, "permission": PermissionLevel.SUPERUSER},
-    "2fa": {"enabled": True, "permission": PermissionLevel.SUPERUSER},
-    "vrcCheck": {"enabled": True, "permission": PermissionLevel.SUPERUSER},
-    
-    # 查询模块
-    "whereis": {"enabled": False, "permission": PermissionLevel.BOUND_ADMIN},
-    "instances": {"enabled": True, "permission": PermissionLevel.UNBOUND_USER},
-    "whois": {"enabled": False, "permission": PermissionLevel.BOUND_ADMIN},
-    
-    # 用户绑定模块
-    "bind": {"enabled": False, "permission": PermissionLevel.UNBOUND_USER},
-    "confirm": {"enabled": False, "permission": PermissionLevel.UNBOUND_USER},
-    "unbind": {"enabled": False, "permission": PermissionLevel.BOUND_USER},
-    "bindinfo": {"enabled": True, "permission": PermissionLevel.BOUND_ADMIN},
-    
-    # 群组管理模块 (建议至少是已绑定管理员)
-
-    "gmembers": {"enabled": False, "permission": PermissionLevel.BOUND_ADMIN},
-    "ginvite": {"enabled": False, "permission": PermissionLevel.BOUND_ADMIN},
-    "gkick": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "gban": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "gunban": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "grole": {"enabled": True, "permission": PermissionLevel.OWNER},
-    "grequests": {"enabled": True, "permission": PermissionLevel.UNBOUND_ADMIN},
-    "gaccept": {"enabled": True, "permission": PermissionLevel.BOUND_ADMIN},
-    "greject": {"enabled": True, "permission": PermissionLevel.BOUND_ADMIN},
-    "gannounce": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "gdelannounce": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "gaudit": {"enabled": False, "permission": PermissionLevel.OWNER},
-    "welcome": {"enabled": True, "permission": PermissionLevel.UNBOUND_USER},
-    "welcome_set": {"enabled": True, "permission": PermissionLevel.BOUND_ADMIN},
-    
-    # Bot 配置管理子命令
-    "bot_blacklist": {"enabled": True, "permission": PermissionLevel.SUPERUSER},  #bot blacklist 子命令（注意！该值设为3以下的数值将不会生效！）
+    name: {"enabled": enabled}
+    for name, enabled in {
+        "vrclLogin": True, "2fa": True, "vrcCheck": True,
+        "whereis": False, "instances": True, "whois": False,
+        "bind": False, "confirm": False, "unbind": False, "bindinfo": True,
+        "gmembers": False, "ginvite": False, "gkick": False, "gban": False,
+        "gunban": False, "grole": True, "grequests": True, "gaccept": True,
+        "greject": True, "gannounce": False, "gdelannounce": False, "gaudit": False,
+        "welcome": True, "welcome_set": True,
+    }.items()
 }
 
 
 class CommandConfig(BaseModel):
-    """单个命令的配置"""
     enabled: bool = True
-    permission: int = Field(default=0, ge=-1, le=5)  # -1 到 5 对应7级权限体系
-    
-    def get_permission_level(self) -> PermissionLevel:
-        return PermissionLevel(self.permission)
+    # 仅兼容并保留旧数据；不参与任何授权决策，也不再提供写入接口。
+    permission: Optional[int] = Field(default=None, ge=-1, le=5)
 
 
 class GroupConfig(BaseModel):
     qq_group_id: str
     default_vrc_group: Optional[str] = None
-    notify_enabled: bool = False
+    notify_enabled: bool = False  # 旧通知字段保留，不作为欢迎发送总闸
     admin_ops_enabled: bool = True
     allow_user_bind: bool = True
-    welcome_message: Optional[str] = None  # 欢迎语，为空则不发送
-    
-    # 命令配置：command_name -> CommandConfig
+    welcome_message: Optional[str] = None
     commands: Dict[str, CommandConfig] = Field(default_factory=dict)
-    
+
     def model_post_init(self, __context):
-        """模型初始化后，确保所有命令都有默认配置"""
-        for cmd_name, defaults in COMMAND_DEFAULTS.items():
-            if cmd_name not in self.commands:
-                self.commands[cmd_name] = CommandConfig(
-                    enabled=defaults["enabled"],
-                    permission=defaults["permission"].value,
-                )
-    
+        for name, defaults in COMMAND_DEFAULTS.items():
+            self.commands.setdefault(name, CommandConfig(enabled=defaults["enabled"]))
+
     def is_command_enabled(self, command_name: str) -> bool:
-        """检查命令是否启用"""
         if command_name in self.commands:
             return self.commands[command_name].enabled
-        # 如果命令不在配置中，使用默认值
         return COMMAND_DEFAULTS.get(command_name, {}).get("enabled", False)
-    
-    def get_command_permission(self, command_name: str) -> PermissionLevel:
-        """获取命令的权限要求"""
-        if command_name in self.commands:
-            return self.commands[command_name].get_permission_level()
-        # 如果命令不在配置中，使用默认值
-        defaults = COMMAND_DEFAULTS.get(command_name, {})
-        return defaults.get("permission", PermissionLevel.UNBOUND_USER)
-    
+
     def set_command_enabled(self, command_name: str, enabled: bool):
-        """设置命令启用状态"""
-        if command_name not in self.commands:
-            self.commands[command_name] = CommandConfig()
-        self.commands[command_name].enabled = enabled
-    
-    def set_command_permission(self, command_name: str, permission: PermissionLevel):
-        """设置命令权限要求"""
-        if command_name not in self.commands:
-            self.commands[command_name] = CommandConfig()
-        self.commands[command_name].permission = permission.value
+        if command_name not in COMMAND_DEFAULTS:
+            raise ValueError("unknown business command")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        self.commands.setdefault(command_name, CommandConfig()).enabled = enabled
 
 
 class GroupConfigStore:
@@ -111,28 +62,35 @@ class GroupConfigStore:
         self._load()
 
     def _load(self):
-        if self._file.exists():
-            try:
-                data = json.loads(self._file.read_text(encoding="utf-8"))
-                self._configs = {
-                    k: GroupConfig(**v) for k, v in data.items()
-                }
-            except (json.JSONDecodeError, Exception) as e:
-                logger.error(f"Failed to load group configs, resetting: {e}")
-                self._configs = {}
+        if not self._file.exists():
+            return
+        # 错误必须传播，不能清空策略并覆盖原文件。
+        try:
+            data = json.loads(self._file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("group config root must be an object")
+            configs = {key: GroupConfig(**value) for key, value in data.items()}
+            if any(key != value.qq_group_id for key, value in configs.items()):
+                raise ValueError("group config key and identity mismatch")
+        except Exception as error:
+            raise RuntimeError("群配置读取失败，禁止回退或覆盖原策略") from error
+        self._configs = configs
 
     def _save(self):
         self._file.parent.mkdir(parents=True, exist_ok=True)
-        data = {k: v.model_dump() for k, v in self._configs.items()}
-        self._file.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        data = {key: value.model_dump() for key, value in self._configs.items()}
+        temporary = self._file.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary, self._file)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def get(self, qq_group_id: str) -> GroupConfig:
         key = str(qq_group_id)
+        # 查询不写文件；只有显式业务修改才持久化。
         if key not in self._configs:
             self._configs[key] = GroupConfig(qq_group_id=key)
-            self._save()
         return self._configs[key]
 
     def set(self, config: GroupConfig):
@@ -140,12 +98,7 @@ class GroupConfigStore:
         self._save()
 
     def get_by_vrc_group(self, vrc_group_id: str) -> list[str]:
-        """根据 VRChat 群组 ID 查找所有绑定的 QQ 群 ID"""
-        result = []
-        for qq_id, config in self._configs.items():
-            if config.default_vrc_group == vrc_group_id:
-                result.append(qq_id)
-        return result
+        return [key for key, config in self._configs.items() if config.default_vrc_group == vrc_group_id]
 
 
 group_config_store = GroupConfigStore()

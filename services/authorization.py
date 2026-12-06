@@ -108,7 +108,7 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
     if action.scope == "private" and not private:
         return False, "❌ 登录会话操作仅私聊可用，请勿在群聊发送凭据"
     # 私聊跨群查询继续保留既有全局管理员硬约束，不作为 OR 允许路径。
-    if (action.superuser or (private and action_name in {"instances", "whereis"})) and not is_config_superuser(bot, event):
+    if (action.superuser or (private and action_name in {"instances", "whereis", "bindgroup_read"})) and not is_config_superuser(bot, event):
         return False, "❌ 此操作需要配置超级管理员身份及业务节点授权"
 
     try:

@@ -103,6 +103,29 @@ class AuthorizationTests(unittest.TestCase):
         self.query.assert_not_awaited()
 
     def test_store_exception_denies(self):
+        import tempfile
+
+        # 只使用隔离测试目录，绝不接触真实群配置。
+        with tempfile.TemporaryDirectory(prefix="vrc-config-test-", dir="D:/.cache") as directory:
+            localstore = ModuleType("nonebot_plugin_localstore")
+            localstore.get_data_dir = lambda name: Path(directory)
+            with patch.dict(sys.modules, {"nonebot_plugin_localstore": localstore}):
+                spec = importlib.util.spec_from_file_location("services.group_config", ROOT / "services/group_config.py")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                store = module.group_config_store
+                config = store.get("7")
+                self.assertFalse(store._file.exists())
+                config.commands["instances"].permission = -1
+                config.default_vrc_group = "grp_test"
+                store.set(config)
+                loaded = module.GroupConfigStore().get("7")
+                self.assertEqual(loaded.commands["instances"].permission, -1)
+                self.assertEqual(loaded.default_vrc_group, "grp_test")
+                store._file.write_text("{broken", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    module.GroupConfigStore()
+                self.assertEqual(store._file.read_text(encoding="utf-8"), "{broken")
         def broken(group_id):
             raise ValueError("bad storage")
         self.auth._group_config = broken

@@ -9,7 +9,7 @@ from nonebot.params import CommandArg
 from nonebot.typing import T_State
 
 from utils import get_vrc_client
-from services.permission import get_permission_level, PermissionLevel, check_command_permission
+from services.authorization import authorize
 from services.group_config import group_config_store
 from services.message_utils import format_success, format_error, send_long_message
 from services.global_config import global_config
@@ -24,43 +24,18 @@ bindgroup_cmd = on_command("bindgroup", priority=5, block=True)
 async def handle_bindgroup(bot: Bot, event: GroupMessageEvent | PrivateMessageEvent, 
                            args: Message = CommandArg()):
     text = args.extract_plain_text().strip()
-    logger.debug(f"bindgroup handler: event={type(event).__name__}, text={text!r}")
-    
-    # 情况1：无参数 - 查询当前绑定状态（任何人可用）
-    if not text:
-        await _handle_query(bot, event)
+    query = not text or (isinstance(event, PrivateMessageEvent) and text.isdigit())
+    action = "bindgroup_read" if query else "bindgroup_manage"
+    allowed, error_msg = await authorize(bot, event, action)
+    if not allowed:
+        await bindgroup_cmd.finish(error_msg)
+    if query:
+        await _handle_query(bot, event, qq_group_id=text or None)
         return
-    
-    # 情况1b：私聊中纯数字 QQ 群号 → 查询该群绑定状态
-    if isinstance(event, PrivateMessageEvent) and text.isdigit():
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await bindgroup_cmd.finish(format_error("私聊查询需要机器人超级管理员权限"))
-        await _handle_query(bot, event, qq_group_id=text)
-        return
-    
-    # 情况2：解绑操作（仅超管可用）
-    if text.lower() in ("unbind", "--unbind", "-u"):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await bindgroup_cmd.finish(format_error("解绑操作需要机器人超级管理员权限"))
-        await _handle_unbind(bot, event)
-        return
-    
-    # 情况2b：私聊解绑指定群 #bindgroup unbind <QQ群号>
     parts = text.split()
-    if parts[0].lower() in ("unbind", "--unbind", "-u") and len(parts) > 1:
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await bindgroup_cmd.finish(format_error("解绑操作需要机器人超级管理员权限"))
-        await _handle_unbind(bot, event, qq_group_id=parts[1])
+    if parts[0].lower() in ("unbind", "--unbind", "-u"):
+        await _handle_unbind(bot, event, qq_group_id=parts[1] if len(parts) > 1 else None)
         return
-    
-    # 情况3：绑定操作（仅超管可用）
-    level = await get_permission_level(bot, event)
-    if level < PermissionLevel.SUPERUSER:
-        await bindgroup_cmd.finish(format_error("绑定/解绑操作需要机器人超级管理员权限"))
-    
     await _handle_bind(bot, event, text)
 
 
@@ -86,7 +61,8 @@ async def _handle_query(bot: Bot, event: GroupMessageEvent | PrivateMessageEvent
         ))
     
     vrc_group_id = config.default_vrc_group
-    bound_qq_groups = group_config_store.get_by_vrc_group(vrc_group_id)
+    # 普通群查询仅显示当前对象，不枚举其它 QQ 群的映射。
+    bound_qq_groups = [qq_group_id]
     
     # 尝试获取群组名称
     vrc_client = get_vrc_client()
@@ -222,10 +198,9 @@ async def handle_welcome(bot: Bot, event: GroupMessageEvent, args: Message = Com
     parts = text.split(maxsplit=1)
     subcmd = parts[0].lower() if parts else ""
     
-    # 查询欢迎语：需要基础权限（默认 UNBOUND_USER，等级 0）
-    # 这样可以拦截黑名单用户，但允许普通成员查看
+    # 查询欢迎语使用运行时节点授权，不按数字身份推断
     if not subcmd or subcmd == "status":
-        allowed, error_msg = await check_command_permission(bot, event, "welcome")
+        allowed, error_msg = await authorize(bot, event, "welcome")
         if not allowed:
             await welcome_cmd.finish(error_msg)
             
@@ -237,7 +212,7 @@ async def handle_welcome(bot: Bot, event: GroupMessageEvent, args: Message = Com
         await send_long_message(welcome_cmd, msg)
         return
 
-    allowed, error_msg = await check_command_permission(bot, event, "welcome_set")
+    allowed, error_msg = await authorize(bot, event, "welcome_set")
     if not allowed:
         await welcome_cmd.finish(error_msg)
 
@@ -273,7 +248,10 @@ async def handle_welcome(bot: Bot, event: GroupMessageEvent, args: Message = Com
         ))
 
 
-@on_notice(priority=5, block=False)
+group_increase = on_notice(priority=5, block=False)
+
+
+@group_increase.handle()
 async def handle_group_increase(bot: Bot, event: NoticeEvent):
     """监听群成员增加事件并发送欢迎消息"""
     if not isinstance(event, GroupIncreaseNoticeEvent):
@@ -291,14 +269,8 @@ async def handle_group_increase(bot: Bot, event: NoticeEvent):
     if not welcome_msg:
         return
 
-    from services.permission import get_permission_level
-    level = await get_permission_level(bot, event)
-    required_level = config.get_command_permission("welcome")
-
-    if level < required_level:
-        logger.debug(f"拦截权限不足用户 {user_id} (当前: {level}, 要求: {required_level}) 的欢迎消息发送")
-        return
-
+    # 自动欢迎是已授权管理员配置的群事件，不是新成员主动执行命令。
+    # 不把无 sender 的 Notice 伪造为 MessageEvent 或群管理员身份。
     if not config.is_command_enabled("welcome"):
         logger.debug(f"群 {qq_group_id} 已禁用 welcome 功能，跳过发送")
         return
@@ -316,7 +288,7 @@ async def handle_group_increase(bot: Bot, event: NoticeEvent):
         final_msg = final_msg.replace("{vrc_name}", vrc_name)
 
         await bot.send_group_msg(group_id=event.group_id, message=final_msg)
-        logger.info(f"已向群 {qq_group_id} 的新成员 {user_id} (权限等级: {level}) 发送欢迎消息")
+        logger.info(f"已向群 {qq_group_id} 的新成员 {user_id} 发送欢迎消息")
         
     except Exception as e:
         logger.error(f"发送欢迎消息失败: {e}")

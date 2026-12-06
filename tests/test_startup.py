@@ -48,7 +48,7 @@ class StartupConfigTests(unittest.TestCase):
     def test_library_dependencies_declared_before_direct_imports(self):
         cases = {
             "services/__init__.py": [
-                ("nonebot_plugin_localstore", ".permission"),
+                ("nonebot_plugin_localstore", ".group_config"),
                 ("nonebot_plugin_apscheduler", ".scheduler_service"),
             ],
             "services/html_render.py": [("nonebot_plugin_htmlkit", "nonebot_plugin_htmlkit")],
