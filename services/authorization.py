@@ -112,6 +112,8 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
         return False, "❌ 此操作需要配置超级管理员身份及业务节点授权"
 
     try:
+        binding = _binding(event.user_id)
+        binding_snapshot = (getattr(binding, "vrc_user_id", None), bool(binding and binding.confirmed))
         if group:
             config = _group_config(event.group_id)
             # 配置/绑定管理动作不能受未知命令默认 False 锁死；其它动作使用既有开关。
@@ -142,6 +144,9 @@ async def authorize(bot, event, action_name: str, *, expected_group_id: Optional
             return False, "❌ 权限服务暂不可用，操作未执行"
         if not allowed.allowed:
             return False, f"❌ 缺少权限节点：{action.node}"
+        current_binding = _binding(event.user_id)
+        if (getattr(current_binding, "vrc_user_id", None), bool(current_binding and current_binding.confirmed)) != binding_snapshot:
+            return False, "❌ 检查期间账号绑定已变化，请重新操作"
         if group:
             current = _group_config(event.group_id)
             now = (current.default_vrc_group, current.is_command_enabled(key), current.admin_ops_enabled, current.allow_user_bind)
