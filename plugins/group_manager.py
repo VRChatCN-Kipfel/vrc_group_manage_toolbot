@@ -12,7 +12,7 @@ from nonebot.params import CommandArg
 from utils import get_vrc_client, check_vrc_auth
 from services.api_guard import api_guard
 from services.message_utils import format_error, send_long_message
-from services.permission import check_command_permission, get_permission_level, PermissionLevel
+from services.authorization import authorize
 
 
 # 创建命令处理器
@@ -29,22 +29,15 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
     - 群聊中：显示当前群绑定的 VRChat 群组的实例
     - 私聊中：仅超管可用，需要指定 grp_xxx
     """
-    # 私聊限制：仅超管可用
+    allowed, error_msg = await authorize(bot, event, "instances")
+    if not allowed:
+        await group_instances.finish(error_msg)
     if isinstance(event, PrivateMessageEvent):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await group_instances.finish("❌ 私聊中仅超级管理员可使用此指令")
-        
         # 私聊中需要指定群组 ID
         group_id = args.extract_plain_text().strip()
         if not group_id or not group_id.startswith("grp_"):
             await group_instances.finish("私聊中用法: #instances <grp_xxx>")
     else:
-        # 检查权限
-        allowed, error_msg = await check_command_permission(bot, event, "instances")
-        if not allowed:
-            await group_instances.finish(error_msg)
-        
         # 群聊中使用已绑定的群组
         from services.group_config import group_config_store
         config = group_config_store.get(str(event.group_id))
@@ -108,17 +101,10 @@ async def handle_user_location(bot: Bot, event: MessageEvent, args: Message = Co
     查询用户当前位置
     用法: /whereis <user_id>
     """
-    # 私聊限制：仅超管可用
-    if isinstance(event, PrivateMessageEvent):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await user_location.finish("❌ 私聊中仅超级管理员可使用此指令")
-    else:
-        # 检查权限
-        allowed, error_msg = await check_command_permission(bot, event, "whereis")
-        if not allowed:
-            await user_location.finish(error_msg)
-    
+    allowed, error_msg = await authorize(bot, event, "whereis")
+    if not allowed:
+        await user_location.finish(error_msg)
+
     user_id = args.extract_plain_text().strip()
     
     if not user_id:
@@ -181,11 +167,9 @@ async def _clear_2fa_after(user_id: str, seconds: int):
 
 @vrc_login.handle()
 async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    # 私聊限制：仅超管可用
-    if isinstance(event, PrivateMessageEvent):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await vrc_login.finish("❌ 私聊中仅超级管理员可使用登录指令")
+    allowed, error_msg = await authorize(bot, event, "vrclLogin")
+    if not allowed:
+        await vrc_login.finish(error_msg)
 
     text = args.extract_plain_text().strip()
 
@@ -249,12 +233,10 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
 
 @vrc_2fa.handle()
 async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    # 私聊限制：仅超管可用
-    if isinstance(event, PrivateMessageEvent):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await vrc_2fa.finish("❌ 私聊中仅超级管理员可使用此指令")
-    
+    allowed, error_msg = await authorize(bot, event, "2fa")
+    if not allowed:
+        await vrc_2fa.finish(error_msg)
+
     user_key = str(event.user_id)
     if user_key not in _pending_2fa_users:
         await vrc_2fa.finish("当前没有待处理的两步验证，请先使用 #vrclLogin")
@@ -265,7 +247,7 @@ async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandA
         await vrc_2fa.finish("验证码应为 6 位数字（如 #2fa 123456）")
         return
 
-    await vrc_2fa.send(f"正在验证两步验证码: {code}...")
+    await vrc_2fa.send("正在验证两步验证码...")
 
     try:
         client = get_vrc_client()
@@ -308,12 +290,10 @@ vrc_check = on_command("vrcCheck", priority=5)
 
 @vrc_check.handle()
 async def handle_vrc_check(bot: Bot, event: MessageEvent):
-    # 私聊限制：仅超管可用
-    if isinstance(event, PrivateMessageEvent):
-        level = await get_permission_level(bot, event)
-        if level < PermissionLevel.SUPERUSER:
-            await vrc_check.finish("❌ 私聊中仅超级管理员可使用此指令")
-    
+    allowed, error_msg = await authorize(bot, event, "vrcCheck")
+    if not allowed:
+        await vrc_check.finish(error_msg)
+
     client = get_vrc_client()
     if not client.config.auth_cookie:
         await vrc_check.finish("❌ 未登录，请使用 #vrclLogin")

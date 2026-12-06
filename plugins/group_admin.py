@@ -6,7 +6,7 @@ from typing import Optional
 
 from utils import get_vrc_client, ensure_vrc_auth
 from services.api_guard import api_guard
-from services.permission import get_permission_level, PermissionLevel, check_command_permission
+from services.authorization import authorize
 from services.message_utils import format_success, format_error, send_long_message
 from services.group_config import group_config_store
 
@@ -37,7 +37,7 @@ gmembers_cmd = on_command("gmembers", priority=5, block=True)
 async def handle_gmembers(bot: Bot, event: GroupMessageEvent, state: T_State,
                           args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gmembers")
+    allowed, error_msg = await authorize(bot, event, "gmembers")
     if not allowed:
         await gmembers_cmd.finish(error_msg)
     
@@ -96,7 +96,7 @@ ginvite_cmd = on_command("ginvite", priority=5, block=True)
 @ginvite_cmd.handle()
 async def handle_ginvite(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "ginvite")
+    allowed, error_msg = await authorize(bot, event, "ginvite")
     if not allowed:
         await ginvite_cmd.finish(error_msg)
 
@@ -144,7 +144,7 @@ gkick_cmd = on_command("gkick", priority=5, block=True)
 async def handle_gkick_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
                            args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gkick")
+    allowed, error_msg = await authorize(bot, event, "gkick")
     if not allowed:
         await gkick_cmd.finish(error_msg)
 
@@ -173,6 +173,10 @@ async def handle_gkick_confirm(bot: Bot, event: GroupMessageEvent, state: T_Stat
     if confirm.strip().lower() != "yes":
         await gkick_cmd.finish("操作已取消")
 
+    allowed, error_msg = await authorize(bot, event, "gkick", expected_group_id=state["group_id"])
+    if not allowed:
+        await gkick_cmd.finish(error_msg)
+
     await require_auth(gkick_cmd)
 
     client = get_vrc_client()
@@ -198,7 +202,7 @@ gban_cmd = on_command("gban", priority=5, block=True)
 async def handle_gban_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
                           args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gban")
+    allowed, error_msg = await authorize(bot, event, "gban")
     if not allowed:
         await gban_cmd.finish(error_msg)
 
@@ -227,6 +231,10 @@ async def handle_gban_confirm(bot: Bot, event: GroupMessageEvent, state: T_State
     if confirm.strip().lower() != "yes":
         await gban_cmd.finish("操作已取消")
 
+    allowed, error_msg = await authorize(bot, event, "gban", expected_group_id=state["group_id"])
+    if not allowed:
+        await gban_cmd.finish(error_msg)
+
     await require_auth(gban_cmd)
 
     client = get_vrc_client()
@@ -251,7 +259,7 @@ gunban_cmd = on_command("gunban", priority=5, block=True)
 @gunban_cmd.handle()
 async def handle_gunban(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gunban")
+    allowed, error_msg = await authorize(bot, event, "gunban")
     if not allowed:
         await gunban_cmd.finish(error_msg)
 
@@ -298,7 +306,7 @@ grole_cmd = on_command("grole", priority=5, block=True)
 @grole_cmd.handle()
 async def handle_grole(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "grole")
+    allowed, error_msg = await authorize(bot, event, "grole")
     if not allowed:
         await grole_cmd.finish(error_msg)
 
@@ -368,7 +376,7 @@ grequests_cmd = on_command("grequests", priority=5, block=True)
 @grequests_cmd.handle()
 async def handle_grequests(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "grequests")
+    allowed, error_msg = await authorize(bot, event, "grequests")
     if not allowed:
         await grequests_cmd.finish(error_msg)
 
@@ -417,7 +425,7 @@ gaccept_cmd = on_command("gaccept", priority=5, block=True)
 @gaccept_cmd.handle()
 async def handle_gaccept(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gaccept")
+    allowed, error_msg = await authorize(bot, event, "gaccept")
     if not allowed:
         await gaccept_cmd.finish(error_msg)
 
@@ -465,7 +473,7 @@ greject_cmd = on_command("greject", priority=5, block=True)
 @greject_cmd.handle()
 async def handle_greject(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "greject")
+    allowed, error_msg = await authorize(bot, event, "greject")
     if not allowed:
         await greject_cmd.finish(error_msg)
 
@@ -514,7 +522,7 @@ gannounce_cmd = on_command("gannounce", priority=5, block=True)
 async def handle_gannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
                                args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gannounce")
+    allowed, error_msg = await authorize(bot, event, "gannounce")
     if not allowed:
         await gannounce_cmd.finish(error_msg)
 
@@ -547,6 +555,10 @@ async def handle_gannounce_confirm(bot: Bot, event: GroupMessageEvent, state: T_
     if confirm.strip().lower() != "yes":
         await gannounce_cmd.finish("操作已取消")
 
+    allowed, error_msg = await authorize(bot, event, "gannounce", expected_group_id=state["group_id"])
+    if not allowed:
+        await gannounce_cmd.finish(error_msg)
+
     await require_auth(gannounce_cmd)
 
     client = get_vrc_client()
@@ -573,7 +585,7 @@ gdelannounce_cmd = on_command("gdelannounce", priority=5, block=True)
 async def handle_gdelannounce_pre(bot: Bot, event: GroupMessageEvent, state: T_State,
                                   args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gdelannounce")
+    allowed, error_msg = await authorize(bot, event, "gdelannounce")
     if not allowed:
         await gdelannounce_cmd.finish(error_msg)
 
@@ -603,6 +615,10 @@ async def handle_gdelannounce_confirm(bot: Bot, event: GroupMessageEvent, state:
     if confirm.strip().lower() != "yes":
         await gdelannounce_cmd.finish("操作已取消")
 
+    allowed, error_msg = await authorize(bot, event, "gdelannounce", expected_group_id=state["group_id"])
+    if not allowed:
+        await gdelannounce_cmd.finish(error_msg)
+
     await require_auth(gdelannounce_cmd)
 
     client = get_vrc_client()
@@ -627,7 +643,7 @@ gaudit_cmd = on_command("gaudit", priority=5, block=True)
 @gaudit_cmd.handle()
 async def handle_gaudit(bot: Bot, event: GroupMessageEvent, args: Message = CommandArg()):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "gaudit")
+    allowed, error_msg = await authorize(bot, event, "gaudit")
     if not allowed:
         await gaudit_cmd.finish(error_msg)
 

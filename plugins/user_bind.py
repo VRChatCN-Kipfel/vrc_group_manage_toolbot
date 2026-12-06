@@ -10,7 +10,7 @@ from nonebot.typing import T_State
 
 from utils import get_vrc_client, check_vrc_auth
 from services.api_guard import api_guard
-from services.permission import PermissionLevel, check_command_permission
+from services.authorization import authorize
 from services.user_binding import user_binding_store, BindingRecord
 from services.message_utils import format_success, format_error, send_long_message
 from services.global_config import global_config
@@ -44,7 +44,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
 
     if text.startswith("force"):
         # 检查权限 - force绑定需要超级管理员
-        allowed, error_msg = await check_command_permission(bot, event, "bind", PermissionLevel.SUPERUSER)
+        allowed, error_msg = await authorize(bot, event, "bind_force")
         if not allowed:
             await bind_cmd.finish(error_msg)
 
@@ -86,7 +86,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         return
 
     # 检查普通bind命令权限
-    allowed, error_msg = await check_command_permission(bot, event, "bind")
+    allowed, error_msg = await authorize(bot, event, "bind")
     if not allowed:
         await bind_cmd.finish(error_msg)
     
@@ -152,7 +152,7 @@ confirm_cmd = on_command("confirm", priority=5, block=True)
 @confirm_cmd.handle()
 async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "confirm")
+    allowed, error_msg = await authorize(bot, event, "confirm")
     if not allowed:
         await confirm_cmd.finish(error_msg)
     
@@ -219,7 +219,7 @@ unbind_cmd = on_command("unbind", priority=5, block=True)
 @unbind_cmd.handle()
 async def handle_unbind_pre(bot: Bot, event: GroupMessageEvent, state: T_State):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "unbind")
+    allowed, error_msg = await authorize(bot, event, "unbind")
     if not allowed:
         await unbind_cmd.finish(error_msg)
     
@@ -236,11 +236,17 @@ async def handle_unbind_pre(bot: Bot, event: GroupMessageEvent, state: T_State):
 
 
 @unbind_cmd.got("confirm")
-async def handle_unbind_confirm(event: GroupMessageEvent, state: T_State,
+async def handle_unbind_confirm(bot: Bot, event: GroupMessageEvent, state: T_State,
                                 confirm: str = ArgPlainText()):
     if confirm.strip().lower() != "yes":
         await unbind_cmd.finish("操作已取消")
 
+    allowed, error_msg = await authorize(bot, event, "unbind")
+    if not allowed:
+        await unbind_cmd.finish(error_msg)
+    current = user_binding_store.get_by_qq(str(event.user_id))
+    if not current or current.vrc_user_id != state["vrc_id"]:
+        await unbind_cmd.finish("绑定已变化，请重新发起解绑")
     user_binding_store.remove(str(event.user_id))
     await unbind_cmd.finish(format_success("已解绑"))
 
@@ -253,7 +259,7 @@ bindinfo_cmd = on_command("bindinfo", priority=5, block=True)
 @bindinfo_cmd.handle()
 async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "bindinfo")
+    allowed, error_msg = await authorize(bot, event, "bindinfo")
     if not allowed:
         await bindinfo_cmd.finish(error_msg)
     
@@ -293,7 +299,7 @@ whois_cmd = on_command("whois", priority=5, block=True)
 @whois_cmd.handle()
 async def handle_whois(bot: Bot, event: GroupMessageEvent):
     # 检查权限
-    allowed, error_msg = await check_command_permission(bot, event, "whois")
+    allowed, error_msg = await authorize(bot, event, "whois")
     if not allowed:
         await whois_cmd.finish(error_msg)
     

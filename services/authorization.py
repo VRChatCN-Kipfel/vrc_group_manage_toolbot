@@ -1,0 +1,147 @@
+"""LuckPerms 业务授权边界，不计算角色、继承或权限节点优先级。"""
+
+from dataclasses import dataclass
+from typing import Optional
+
+from nonebot import require as require_plugin
+from nonebot.adapters.onebot.v11 import GroupMessageEvent, PrivateMessageEvent
+
+require_plugin("nonebot_plugin_onebot_luckperms")
+from nonebot_plugin_onebot_luckperms import (
+    check_permission_result, register_context_provider, register_node,
+)
+
+
+@dataclass(frozen=True)
+class Action:
+    node: str
+    description: str
+    scope: str = "group"
+    bound_group: bool = False
+    category: Optional[str] = None
+    superuser: bool = False
+    enabled_key: Optional[str] = None
+
+
+# 注册表是业务接口，不是授权来源；默认授权由运行时官方节点配置。
+ACTIONS = {
+    "vrclLogin": Action("vrc.auth.login", "管理登录会话", "private", superuser=True),
+    "2fa": Action("vrc.auth.verify", "验证登录会话", "private", superuser=True),
+    "vrcCheck": Action("vrc.auth.inspect", "检查登录会话", "private", superuser=True),
+    "instances": Action("vrc.instances.read", "查询群实例", "both", bound_group=True),
+    "whereis": Action("vrc.users.locate", "查询用户位置", "both"),
+    "whois": Action("vrc.users.locate", "查询绑定用户位置"),
+    "bindinfo": Action("vrc.users.binding.read", "查询账号绑定"),
+    "bind": Action("vrc.binding.create", "创建账号绑定", category="binding"),
+    "confirm": Action("vrc.binding.confirm", "确认账号绑定", category="binding"),
+    "unbind": Action("vrc.binding.remove", "移除账号绑定", category="binding"),
+    "bind_force": Action("vrc.binding.force", "强制绑定账号", category="binding", superuser=True, enabled_key="bind"),
+    "gmembers": Action("vrc.group.members.read", "查询群成员", bound_group=True, category="admin"),
+    "ginvite": Action("vrc.group.invite", "邀请群成员", bound_group=True, category="admin"),
+    "gkick": Action("vrc.group.kick", "踢出群成员", bound_group=True, category="admin"),
+    "gban": Action("vrc.group.ban", "封禁群成员", bound_group=True, category="admin"),
+    "gunban": Action("vrc.group.unban", "解封群成员", bound_group=True, category="admin"),
+    "grole": Action("vrc.group.roles.assign", "分配群角色", bound_group=True, category="admin"),
+    "grequests": Action("vrc.group.requests.read", "查询入群申请", bound_group=True, category="admin"),
+    "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
+    "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
+    "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),
+    "gdelannounce": Action("vrc.group.announcements.delete", "删除群公告", bound_group=True, category="admin"),
+    "gaudit": Action("vrc.group.audit.read", "查询群审计", bound_group=True, category="admin"),
+    "bindgroup_read": Action("vrc.group.binding.read", "查询群绑定", "both"),
+    "bindgroup_manage": Action("vrc.group.binding.manage", "修改群绑定", "both", superuser=True),
+    "welcome": Action("vrc.welcome.read", "查看欢迎消息"),
+    "welcome_set": Action("vrc.welcome.manage", "管理欢迎消息"),
+    "bot": Action("vrc.config.manage", "管理业务配置", superuser=True),
+}
+RESTRICTION_NODE = "vrc.access.blocked"
+
+for _action in ACTIONS.values():
+    register_node(_action.node, _action.description, default=False)
+register_node(RESTRICTION_NODE, "正向访问限制标记；true 时拒绝全部业务动作", default=False)
+
+
+def is_config_superuser(bot, event) -> bool:
+    user_id = str(event.user_id)
+    return user_id in bot.config.superusers or "onebot:" + user_id in bot.config.superusers
+
+
+def _group_config(group_id):
+    from .group_config import group_config_store
+    return group_config_store.get(str(group_id))
+
+
+def _binding(user_id):
+    from .user_binding import user_binding_store
+    return user_binding_store.get_by_qq(str(user_id))
+
+
+class VRCContextProvider:
+    """只从业务存储读取事实；不接受聊天正文提供的身份或目标。"""
+
+    context_keys = {"vrc_account_bound", "vrc_group_id"}
+
+    async def __call__(self, bot, event, current_ctx):
+        binding = _binding(event.user_id)
+        result = {"vrc_account_bound": "true" if binding and binding.confirmed else "false"}
+        if isinstance(event, GroupMessageEvent):
+            config = _group_config(event.group_id)
+            if config.default_vrc_group:
+                result["vrc_group_id"] = config.default_vrc_group
+        return result
+
+
+register_context_provider(VRCContextProvider())
+
+
+async def authorize(bot, event, action_name: str, *, expected_group_id: Optional[str] = None) -> tuple[bool, str]:
+    """每次查询当前授权；副作用前可携带预确认目标，变化就拒绝。"""
+    action = ACTIONS.get(action_name)
+    if action is None:
+        return False, "❌ 未注册的业务动作"
+    group = isinstance(event, GroupMessageEvent)
+    private = isinstance(event, PrivateMessageEvent)
+    if not (group or private):
+        return False, "❌ 不支持的授权事件"
+    if action.scope == "group" and not group:
+        return False, "❌ 此操作仅群聊可用"
+    if action.scope == "private" and not private:
+        return False, "❌ 登录会话操作仅私聊可用，请勿在群聊发送凭据"
+    # 私聊跨群查询继续保留既有全局管理员硬约束，不作为 OR 允许路径。
+    if (action.superuser or (private and action_name in {"instances", "whereis"})) and not is_config_superuser(bot, event):
+        return False, "❌ 此操作需要配置超级管理员身份及业务节点授权"
+
+    try:
+        if group:
+            config = _group_config(event.group_id)
+            # 配置/绑定管理动作不能受未知命令默认 False 锁死；其它动作使用既有开关。
+            key = action.enabled_key or action_name
+            if action_name not in {"bot", "bindgroup_read", "bindgroup_manage"} and not config.is_command_enabled(key):
+                return False, f"❌ 命令 #{key} 在此群已被禁用"
+            if action.category == "admin" and not config.admin_ops_enabled:
+                return False, "❌ 此群已关闭管理操作"
+            if action.category == "binding" and not config.allow_user_bind:
+                return False, "❌ 此群已关闭用户绑定"
+            target = config.default_vrc_group
+            if action.bound_group and not target:
+                return False, "❌ 当前群尚未绑定 VRChat 群组"
+            if expected_group_id is not None and target != expected_group_id:
+                return False, "❌ 群绑定已变化，请重新发起操作"
+        elif expected_group_id is not None:
+            return False, "❌ 私聊操作不能复用群确认目标"
+
+        # 限制标记是正向独立检查，不依赖否定节点压过所有 allow 的假设。
+        blocked = await check_permission_result(bot, event, RESTRICTION_NODE)
+        if blocked.fault is not None:
+            return False, "❌ 权限服务暂不可用，操作未执行"
+        if blocked.allowed:
+            return False, "❌ 当前账号在此上下文中被限制访问"
+        allowed = await check_permission_result(bot, event, action.node)
+        if allowed.fault is not None:
+            return False, "❌ 权限服务暂不可用，操作未执行"
+        if not allowed.allowed:
+            return False, f"❌ 缺少权限节点：{action.node}"
+        return True, ""
+    except Exception:
+        # 存储/上下文异常不回退到等级、默认策略或超级用户直接放行。
+        return False, "❌ 授权检查未可靠完成，操作未执行"
