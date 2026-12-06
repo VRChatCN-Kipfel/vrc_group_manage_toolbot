@@ -163,6 +163,7 @@ async def _clear_2fa_after(user_id: str, seconds: int):
     await asyncio.sleep(seconds)
     _pending_2fa_users.discard(user_id)
     _pending_2fa_tasks.pop(user_id, None)
+    get_vrc_client()._pending_2fa_cookies.pop(user_id, None)
 
 
 @vrc_login.handle()
@@ -205,7 +206,11 @@ async def handle_vrc_login(bot: Bot, event: MessageEvent, args: Message = Comman
 
     try:
         client = get_vrc_client()
-        result = await client.login(user_id=str(event.user_id))
+        async def recheck_password_login():
+            allowed, error_msg = await authorize(bot, event, "vrclLogin")
+            if not allowed:
+                raise PermissionError(error_msg)
+        result = await client.login(user_id=str(event.user_id), before_commit=recheck_password_login)
     except Exception as e:
         logger.error("VRChat 登录异常")
         await vrc_login.finish("登录未完成，请检查服务状态。")
@@ -245,7 +250,11 @@ async def handle_vrc_2fa(bot: Bot, event: MessageEvent, args: Message = CommandA
 
     try:
         client = get_vrc_client()
-        result = await client.verify_2fa(code, user_id=str(event.user_id))
+        async def recheck_2fa():
+            allowed, error_msg = await authorize(bot, event, "2fa")
+            if not allowed or user_key not in _pending_2fa_users:
+                raise PermissionError(error_msg or "两步验证请求已过期")
+        result = await client.verify_2fa(code, user_id=str(event.user_id), before_commit=recheck_2fa)
     except Exception as e:
         logger.error("VRChat 两步验证异常")
         _pending_2fa_users.discard(user_key)

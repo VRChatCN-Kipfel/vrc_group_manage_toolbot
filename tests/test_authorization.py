@@ -215,6 +215,45 @@ class CookieSessionTests(unittest.TestCase):
             old.aclose.assert_awaited_once()
         asyncio.run(scenario())
 
+        # 同一集中回归核对密码/2FA只把候选凭据交给提交接口，不改共享状态。
+        methods = [n for c in source.body if isinstance(c, ast.ClassDef) for n in c.body
+                   if isinstance(n, ast.AsyncFunctionDef) and n.name in {"login", "verify_2fa"}]
+        responses = []
+        class HTTPClient:
+            def __init__(self, **kwargs):
+                pass
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                pass
+            async def get(self, *args, **kwargs):
+                return responses.pop(0)
+            async def post(self, *args, **kwargs):
+                return responses.pop(0)
+        env = {"Optional": __import__("typing").Optional,
+               "httpx": SimpleNamespace(AsyncClient=HTTPClient, BasicAuth=lambda *args: args),
+               "logger": SimpleNamespace(error=lambda message: None)}
+        exec(compile(ast.Module(body=methods, type_ignores=[]), "auth-methods", "exec"), env)
+        auth = SimpleNamespace(config=SimpleNamespace(username="test-user", password="test-password", auth_cookie="test-original", base_url="https://example.invalid", timeout=1),
+                               _pending_2fa_cookies={}, login_with_cookie=AsyncMock(return_value=object()))
+        def response(cookie=None, twofa=None, needs=False, status=200):
+            return SimpleNamespace(status_code=status, cookies={"auth": cookie, "twoFactorAuth": twofa},
+                                   json=lambda: {"requiresTwoFactorAuth": needs})
+        async def auth_flows():
+            check = AsyncMock()
+            responses[:] = [response(cookie="test-new")]
+            self.assertTrue(await env["login"](auth, user_id="42", before_commit=check))
+            auth.login_with_cookie.assert_awaited_with("test-new", before_commit=check)
+            responses[:] = [response(twofa="test-pending", needs=True)]
+            self.assertEqual(await env["login"](auth, user_id="42", before_commit=check), "need_2fa")
+            responses[:] = [response(twofa="test-verified"), response(cookie="test-final")]
+            self.assertTrue(await env["verify_2fa"](auth, "000000", user_id="42", before_commit=check))
+            self.assertNotIn("42", auth._pending_2fa_cookies)
+            self.assertEqual(auth.config.auth_cookie, "test-original")
+            responses[:] = [response(status=401)]
+            self.assertFalse(await env["login"](auth, before_commit=check))
+        asyncio.run(auth_flows())
+
 
 if __name__ == "__main__":
     unittest.main()

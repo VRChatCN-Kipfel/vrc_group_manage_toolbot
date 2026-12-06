@@ -126,146 +126,79 @@ class VRCClient:
             self.client = None
             self._authenticated = False
     
-    async def verify_2fa(self, tfa_code: str, user_id: str = None):
-        try:
-            user = self.config.username
-            pwd = self.config.password
-            if not user or not pwd:
-                return False
-            client = await self._get_client()
-            logger.info("Submitting 2FA verification")
-            # 构建请求参数：BasicAuth + twoFactorAuth cookie
-            kwargs = {"json": {"code": tfa_code}}
-            cookie_key = str(user_id) if user_id else "_default"
-            pending_cookie = self._pending_2fa_cookies.get(cookie_key)
-            if pending_cookie:
-                kwargs["headers"] = {"Cookie": f"twoFactorAuth={pending_cookie}"}
-            else:
-                kwargs["auth"] = httpx.BasicAuth(user, pwd)
-            tfa_response = await client.post(
-                "/auth/twofactorauth/totp/verify",
-                **kwargs,
-            )
-            logger.info(f"2FA verify status: {tfa_response.status_code}")
-            if tfa_response.status_code == 429:
-                logger.warning("2FA verify 429 rate limited, waiting 5s and retrying...")
-                await asyncio.sleep(5)
-                tfa_response = await client.post(
-                    "/auth/twofactorauth/totp/verify",
-                    **kwargs,
-                )
-                logger.info(f"2FA verify retry status: {tfa_response.status_code}")
-            if tfa_response.status_code != 200:
-                logger.error(f"2FA verify non-200 status: {tfa_response.status_code}")
-                return False
-            self._pending_2fa_cookies.pop(cookie_key, None)
-            twofa_cookie = tfa_response.cookies.get("twoFactorAuth")
-            if not twofa_cookie:
-                logger.error("No twoFactorAuth cookie in verification response")
-                return False
-            logger.info(f"2FA verify passed, getting final auth cookie...")
-            final_client = httpx.AsyncClient(
-                base_url=self.config.base_url,
-                auth=httpx.BasicAuth(user, pwd),
-                headers={
-                    "User-Agent": "VRChat-Group-Manage-ToolBot/1.0",
-                    "Cookie": f"twoFactorAuth={twofa_cookie}",
-                },
-                timeout=self.config.timeout,
-            )
-            try:
-                final_response = await final_client.get("/auth/user")
-                logger.info(f"Final auth: {final_response.status_code}, "
-                           f"cookies={list(dict(final_response.cookies).keys())}")
-                if final_response.status_code == 200:
-                    final_cookie = final_response.cookies.get("auth")
-                    if final_cookie:
-                        self.config.auth_cookie = final_cookie
-                        self.client = None
-                        self._authenticated = True
-                        logger.success("VRChat API 登录成功（两步验证）")
-                        self._save_cookie()
-                        return True
-                    else:
-                        logger.error("No auth cookie in final response")
-                else:
-                    logger.error(f"Final auth failed: {final_response.status_code}")
-            finally:
-                await final_client.aclose()
+    async def verify_2fa(self, tfa_code: str, user_id: str = None, *, before_commit=None):
+        """两步验证使用独立客户端，只有已验证 Cookie 可进入提交边界。"""
+        user, password = self.config.username, self.config.password
+        key = str(user_id) if user_id else "_default"
+        pending = self._pending_2fa_cookies.get(key)
+        if not user or not password or not pending:
             return False
-        except Exception as e:
-            logger.error("2FA verification exception")
+        try:
+            async with httpx.AsyncClient(base_url=self.config.base_url,
+                                         headers={"User-Agent": "VRChat-Group-Manage-ToolBot/1.0"},
+                                         timeout=self.config.timeout) as client:
+                if before_commit is not None:
+                    await before_commit()
+                response = await client.post(
+                    "/auth/twofactorauth/totp/verify",
+                    json={"code": tfa_code}, headers={"Cookie": f"twoFactorAuth={pending}"},
+                )
+                if response.status_code != 200:
+                    return False
+                verified = response.cookies.get("twoFactorAuth")
+                if not verified:
+                    return False
+                if before_commit is not None:
+                    await before_commit()
+                final = await client.get("/auth/user", auth=httpx.BasicAuth(user, password),
+                                         headers={"Cookie": f"twoFactorAuth={verified}"})
+                if final.status_code != 200:
+                    return False
+                cookie = final.cookies.get("auth")
+                if not cookie:
+                    return False
+            result = await self.login_with_cookie(cookie, before_commit=before_commit)
+            if result is not None:
+                self._pending_2fa_cookies.pop(key, None)
+                return True
+            return False
+        except Exception:
+            logger.error("2FA verification did not complete; active session preserved")
             return False
 
-    async def login(self, username: Optional[str] = None, password: Optional[str] = None, user_id: str = None):
-        """
-        登录 VRChat API
-        
-        Args:
-            username: 用户名
-            password: 密码
-            
-        Returns:
-            True: 登录成功
-            "need_2fa": 需要两步验证
-            False: 登录失败
-        """
+    async def login(self, username: Optional[str] = None, password: Optional[str] = None,
+                    user_id: str = None, *, before_commit=None):
+        """密码登录不复用现有会话；成功后进入同一候选 Cookie 提交边界。"""
+        user = username or self.config.username
+        password = password or self.config.password
+        if not user or not password:
+            return False
         try:
-            client = await self._get_client()
-            
-            # 使用提供的凭据或配置中的凭据
-            user = username or self.config.username
-            pwd = password or self.config.password
-            
-            if not user or not pwd:
-                logger.error("缺少用户名或密码")
-                return False
-            
-            # 发送登录请求
-            response = await client.get(
-                "/auth/user",
-                auth=(user, pwd),
-            )
-            
-            if response.status_code == 200:
-                # 检查是否需要两步验证
-                response_data = response.json()
-                
-                if response_data.get("requiresTwoFactorAuth"):
-                    twofa_cookie = response.cookies.get("twoFactorAuth")
-                    if twofa_cookie:
-                        if user_id:
-                            self._pending_2fa_cookies[str(user_id)] = twofa_cookie
-                        else:
-                            self._pending_2fa_cookies["_default"] = twofa_cookie
-                        logger.info("需要两步验证码，已保存 twoFactorAuth cookie")
-                    else:
-                        logger.warning("需要两步验证但未收到 twoFactorAuth cookie")
-                    return "need_2fa"
-                else:
-                    # 不需要两步验证
-                    auth_cookie = response.cookies.get("auth")
-                    if auth_cookie:
-                        self.config.auth_cookie = auth_cookie
-                    else:
-                        # 已通过 cookie 认证，无新 cookie 下发
-                        pass
-                    if not self.config.auth_cookie:
-                        logger.error("登录成功但未获取到认证 cookie")
+            async with httpx.AsyncClient(base_url=self.config.base_url,
+                                         headers={"User-Agent": "VRChat-Group-Manage-ToolBot/1.0"},
+                                         timeout=self.config.timeout) as client:
+                if before_commit is not None:
+                    await before_commit()
+                response = await client.get("/auth/user", auth=httpx.BasicAuth(user, password))
+                if response.status_code != 200:
+                    return False
+                if response.json().get("requiresTwoFactorAuth"):
+                    pending = response.cookies.get("twoFactorAuth")
+                    if not pending:
                         return False
-                    self.client = None
-                    self._authenticated = True
-                    logger.success("VRChat API 登录成功")
-                    self._save_cookie()
-                    return True
-            
-            logger.error(f"VRChat API 登录失败: {response.status_code}")
+                    if before_commit is not None:
+                        await before_commit()
+                    key = str(user_id) if user_id else "_default"
+                    self._pending_2fa_cookies[key] = pending
+                    return "need_2fa"
+                cookie = response.cookies.get("auth")
+                if not cookie:
+                    return False
+            return await self.login_with_cookie(cookie, before_commit=before_commit) is not None
+        except Exception:
+            logger.error("Password login did not complete; active session preserved")
             return False
-            
-        except Exception as e:
-            logger.error("VRChat API 登录异常")
-            return False
-    
+
     async def get_current_user(self) -> Optional[User]:
         try:
             r = await self._request("GET", "/auth/user")
