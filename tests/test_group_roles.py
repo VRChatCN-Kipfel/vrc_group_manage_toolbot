@@ -255,7 +255,7 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("角色：Target", str(matcher.finish.call_args_list))
                     self.assertFalse(lifecycle.tasks)
                     if failure == "closed": matcher.finish.assert_not_called()
-                    else: self.assertEqual(matcher.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+                    else: self.assertEqual(matcher.finish.call_args.args[0], messages.WITHHELD_TEXT)
                     await lifecycle.close()
 
     async def test_production_adapter_fixed_spec_registration(self):

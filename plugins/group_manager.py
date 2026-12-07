@@ -41,18 +41,23 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
         if not 1 <= page <= 10000 or len(contains) > 100: raise ValueError("分页参数超出范围")
         group_id = await canonical_target(bot, event, target_text)
     except (ValueError, PermissionError) as error:
-        await group_instances.finish(str(error))
+        # 参数/目标解析错误不含业务数据，直接回给用户，不经过发送前权限复核。
+        await globals()["group_instances"].finish(str(error))
     if not group_id:
-        await group_instances.finish("用法：#instances <grp_标识/短码/群链接>；群聊可省略以使用默认目标")
+        await globals()["group_instances"].finish(
+            "用法：#instances <群组ID/短码/群链接> [页码] [contains=关键词]\n"
+            "私聊必须给出目标；群聊可省略，使用该群绑定的默认目标。"
+        )
     allowed, error_msg = await authorize_bounded(bot, event, "instances", target_group_id=group_id)
     if not allowed:
-        await group_instances.finish(error_msg)
+        # 授权拒绝原因不含业务数据，直接回，避免它自己被发送前复核二次拦截。
+        await globals()["group_instances"].finish(error_msg)
 
     msg = ""
     client = get_vrc_client()
     err = await check_vrc_auth_restored(client)
     if err:
-        await group_instances.finish(err)
+        await globals()["group_instances"].finish(err)
         return
 
     group_instances.target = group_id
@@ -70,33 +75,39 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
             if not success2:
                 msg = format_error(err2 or "获取实例列表失败")
             elif not instances:
-                msg = f"群组: {group.name}\n单次响应本地分页，第{page}页；抓取0条，显示0条。\n本次响应未观察到实例，不保证全量或并发一致快照。"
+                msg = f"【{group.name}】\n当前没有可见实例。"
             else:
-                msg = f"群组: {group.name}\n"
-                msg += f"成员数: {group.memberCount or 'N/A'}\n"
-                msg += f"在线成员: {group.onlineMemberCount or 'N/A'}\n\n"
+                msg = f"【{group.name}】\n"
+                msg += f"成员 {group.memberCount or '?'} · 在线 {group.onlineMemberCount or '?'}\n"
                 from utils.VRC.vrc_models import page_view
                 view = page_view(instances, page, 10, local=True, contains=contains)
-                msg += f"实例：单次响应本地分页，第{page}页；响应抓取{view.fetched}条，本页显示{view.shown}条。\n"
-                msg += "contains仅当前本地页筛选，不是全量远端筛选。\n" if contains else ""
-                msg += "响应可能并发变化，不保证全量或一致快照。\n"
+                if view.shown < view.fetched:
+                    msg += f"\n实例（第 {page} 页，{view.fetched} 条中筛出 {view.shown} 条）：\n"
+                elif page > 1:
+                    msg += f"\n实例（第 {page} 页）：\n"
+                else:
+                    msg += "\n实例：\n"
                 for i, inst in enumerate(view.items, (page-1)*10+1):
                     name = inst.worldName or inst.worldId or "未知"
                     msg += f"{i}. {name}\n"
-                    msg += f"   群组内: {inst.userCount} 人\n"
                     if inst.location and ":" in inst.location:
                         inst_ok, detail, _ = await checked_query(client.get_instance, inst.location)
                         if inst_ok and detail:
                             cap = f"/{detail.capacity}" if detail.capacity else ""
-                            msg += f"   在线: {detail.userCount}{cap} 人\n"
+                            msg += f"   群内 {inst.userCount} 人 · 在线 {detail.userCount}{cap} 人\n"
+                        else:
+                            msg += f"   群内 {inst.userCount} 人\n"
+                    else:
+                        msg += f"   群内 {inst.userCount} 人\n"
                 if view.maybe_next:
-                    msg += f"下一本地页：#instances {group_id} {page+1}" + (" contains=" + contains if contains else "")
+                    msg += f"\n更多 → #instances {group_id} {page+1}" + (" contains=" + contains if contains else "")
                 else:
-                    msg += "本次响应已到末页，不代表跨请求稳定快照。"
-                if view.reason == "duplicate_ids_partial": msg += "\n重复ID已去重，完整性partial。"
+                    msg += "\n（已到最后一页）"
+                if view.reason == "duplicate_ids_partial":
+                    msg += "\n（响应含重复 ID，已去重）"
     except Exception as e:
         logger.error("查询群组实例未完成")
-        msg = "查询未完成，响应或分页数据不符合契约"
+        msg = "❌ 查询失败：VRChat 返回的数据不符合预期"
 
     await send_long_message(group_instances, msg)
 

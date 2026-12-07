@@ -6,12 +6,18 @@ if TYPE_CHECKING:
     from nonebot.matcher import Matcher
 
 
+WITHHELD_TEXT = (
+    "⚠️ 命令已执行，但发送前权限复核未通过，结果未显示。\n"
+    "请确认目标是 VRChat 群组、且对应权限仍有效后重试。"
+)
+
+
 def core_error(result):
     if result.delivery_status == "withheld":
-        return "结果发送前授权未通过，业务结果未公开"
+        return WITHHELD_TEXT
     if result.status == "outcome_unknown":
-        return "请求可能已执行，结果未知；请核对，勿重复提交"
-    return "VRChat 操作未完成：" + (result.safe_error_code or result.status)
+        return "⚠️ 请求可能已执行，但没拿到确定结果。请先到 VRChat 核对，不要重复提交。"
+    return "❌ VRChat 操作未完成：" + (result.safe_error_code or result.status)
 
 
 MAX_MESSAGE_LENGTH = 3800
@@ -104,7 +110,7 @@ class DeliveryLifecycle:
             if self.closed:
                 return False
             if not allowed:
-                await asyncio.wait_for(protected.matcher.finish("结果发送前授权未通过，业务结果未公开"), self.timeout)
+                await asyncio.wait_for(protected.matcher.finish(WITHHELD_TEXT), self.timeout)
                 return False
             # No intervening await between stop check and invoking the transport.
             await asyncio.wait_for(getattr(protected.matcher, method)(message), self.timeout)

@@ -983,7 +983,7 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             protected = messages.ProtectedMatcher(matcher, object(), SimpleNamespace(user_id=42, group_id=7), "whereis")
             await messages.send_long_message(protected, "FIRST-SENTINEL" + "x" * 3800 + "SECOND-PRIVATE-SENTINEL")
             self.assertEqual(matcher.send.await_count, 1)
-            self.assertEqual(matcher.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+            self.assertEqual(matcher.finish.call_args.args[0], messages.WITHHELD_TEXT)
             self.assertNotIn("SECOND-PRIVATE", matcher.finish.call_args.args[0])
             for stop in (False, True):
                 lifecycle = messages.DeliveryLifecycle(max_pending=1, timeout=.01)
@@ -1007,7 +1007,7 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
                     await guarded.finish("POST-STOP-SENTINEL")
                     target.finish.assert_not_awaited()
                 else:
-                    self.assertEqual(target.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+                    self.assertEqual(target.finish.call_args.args[0], messages.WITHHELD_TEXT)
                     await lifecycle.close()
             import ast
             tree = ast.parse((ROOT / "plugins/group_manager.py").read_text(encoding="utf-8"))
@@ -1032,7 +1032,7 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             await env["handle_user_location"](object(), SimpleNamespace(user_id=42, group_id=7),
                        SimpleNamespace(extract_plain_text=lambda: "usr_test"))
             self.assertNotIn("PRIVATE-NAME", str(matcher.finish.call_args))
-            self.assertEqual(matcher.finish.call_args.args[0], "结果发送前授权未通过，业务结果未公开")
+            self.assertEqual(matcher.finish.call_args.args[0], messages.WITHHELD_TEXT)
 
     async def test_session_revision_wait_and_typed_single_send_faults(self):
         def handler(req):
