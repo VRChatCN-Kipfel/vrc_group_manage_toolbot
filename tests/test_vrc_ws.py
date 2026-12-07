@@ -9,14 +9,28 @@ from unittest.mock import patch
 import json
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# vrc_ws 用 `from ...services.vrc_core`，需要包上下文才能解析；
+# 这里搭最小骨架，再把离线 core 挂到真实点分名下供其导入。
+_pkg = "vrc_group_manage_toolbot"
+for _name, _sub in ((_pkg, ""), (f"{_pkg}.utils", "utils"),
+                    (f"{_pkg}.utils.VRC", "utils/VRC"),
+                    (f"{_pkg}.services", "services")):
+    if _name not in sys.modules:
+        _m = ModuleType(_name)
+        _m.__path__ = [str(ROOT / _sub) if _sub else str(ROOT)]
+        _m.__package__ = _name
+        sys.modules[_name] = _m
+
 cs = importlib.util.spec_from_file_location("ws_offline_core", ROOT / "services/vrc_core.py")
 coremod = importlib.util.module_from_spec(cs)
-sys.modules[cs.name] = coremod
 cs.loader.exec_module(coremod)
 spec = importlib.util.spec_from_file_location("ws_offline_listener", ROOT / "utils/VRC/vrc_ws.py")
 wsmod = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = wsmod
-with patch.dict(sys.modules, {"services.vrc_core": coremod}):
+wsmod.__package__ = f"{_pkg}.utils.VRC"
+sys.modules["ws_offline_listener"] = wsmod
+with patch.dict(sys.modules, {f"{_pkg}.services.vrc_core": coremod,
+                              "services.vrc_core": coremod}):
     spec.loader.exec_module(wsmod)
 
 

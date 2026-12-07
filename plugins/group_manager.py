@@ -7,14 +7,14 @@ from nonebot import on_command, logger
 from nonebot.adapters.onebot.v11 import MessageEvent, GroupMessageEvent, PrivateMessageEvent, Bot, Message
 from nonebot.params import CommandArg
 
-from utils import get_vrc_client, check_vrc_auth_restored
-from services.vrc_adapter import call_vrc
-from services.message_utils import authorize_bounded, ProtectedMatcher, format_error, send_long_message
-from services.authorization import authorize
+from ..utils import get_vrc_client, check_vrc_auth_restored
+from ..services.vrc_adapter import call_vrc
+from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_error, send_long_message
+from ..services.authorization import authorize
 
 
 async def canonical_target(bot, event, value):
-    from services.group_target import resolve_group_target
+    from ..services.group_target import resolve_group_target
     return await resolve_group_target(bot, event, value)
 
 
@@ -30,7 +30,7 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
     group_instances = ProtectedMatcher(globals()["group_instances"], bot, event, "instances")
     """查询显式目标或默认群；授权范围由 OBLP 上下文节点决定。"""
     text = args.extract_plain_text().strip()
-    from services.group_target import split_target
+    from ..services.group_target import split_target
     try:
         target_text, remaining = split_target(text)
         page, contains = 1, ""
@@ -79,7 +79,7 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
             else:
                 msg = f"【{group.name}】\n"
                 msg += f"成员 {group.memberCount or '?'} · 在线 {group.onlineMemberCount or '?'}\n"
-                from utils.VRC.vrc_models import page_view
+                from ..utils.VRC.vrc_models import page_view
                 view = page_view(instances, page, 10, local=True, contains=contains)
                 if view.shown < view.fetched:
                     msg += f"\n实例（第 {page} 页，{view.fetched} 条中筛出 {view.shown} 条）：\n"

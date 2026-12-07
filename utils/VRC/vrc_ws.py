@@ -16,7 +16,7 @@ import time
 from urllib.parse import quote
 
 from websockets.asyncio.client import connect
-from services.vrc_core import HandshakeError, SafeEvent
+from ...services.vrc_core import HandshakeError, SafeEvent
 
 
 _ALLOWED = frozenset({"friend-online", "friend-offline", "friend-location", "user-update",

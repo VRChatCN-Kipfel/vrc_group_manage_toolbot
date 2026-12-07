@@ -1,4 +1,15 @@
-"""统一启动入口，同时供命令行和 ASGI 的 bot:app 使用。"""
+"""统一启动入口，同时供命令行和 ASGI 的 bot:app 使用。
+
+本文件只是启动器：初始化 NoneBot、注册适配器、加载库插件，
+然后把生命周期交给插件包的 `install_lifecycle`。
+
+命令注册与 VRC WebSocket 启停的权威都在包根 `__init__.py`，
+此处不重复定义，避免两套实现漂移。
+"""
+
+import importlib.util
+import sys
+from pathlib import Path
 
 import nonebot
 from nonebot.adapters.onebot.v11 import Adapter
@@ -9,46 +20,35 @@ driver = nonebot.get_driver()
 driver.register_adapter(Adapter)
 
 
-_vrc_ws = None
+def load_toolbot_package():
+    """把仓库根作为插件包加载。
+
+    目录名含连字符，不能直接 import，因此用 spec 指定合法模块名。
+    包内使用相对导入，加载后 `services`/`utils` 均按子包解析。
+    """
+    root = Path(__file__).resolve().parent
+    spec = importlib.util.spec_from_file_location(
+        "vrc_group_manage_toolbot",
+        root / "__init__.py",
+        submodule_search_locations=[str(root)],
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("无法构造插件包 spec")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["vrc_group_manage_toolbot"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-@driver.on_startup
-async def _start_vrc_ws():
-    global _vrc_ws
-    from services.vrc_adapter import get_vrc_core
-    from utils.VRC.vrc_ws import VRCWebSocket
+# 库插件先于业务包：业务包在导入期即 require 它们。
+nonebot.load_plugin("nonebot_plugin_localstore")
+nonebot.load_plugin("nonebot_plugin_apscheduler")
+nonebot.load_plugin("nonebot_plugin_htmlkit")
+nonebot.load_plugin("nonebot_plugin_onebot_luckperms")
 
-    if _vrc_ws is None:
-        _vrc_ws = VRCWebSocket(get_vrc_core())
-    _vrc_ws.start()  # 独立任务，不等待握手，不发送业务通知。
-
-
-# NoneBot 关闭钩子逆序执行：先注册客户端清理，让插件先停止调度。
-@driver.on_shutdown
-async def _shutdown():
-    from utils import get_vrc_client
-
-    from services.vrc_adapter import close_vrc_core
-
-    try:
-        try:
-            if _vrc_ws is not None:
-                await _vrc_ws.close()
-        finally:
-            await close_vrc_core()
-    finally:
-        await get_vrc_client().close()
-
-
-nonebot.load_from_toml("pyproject.toml")
-
-# NoneBot 批量加载会记录并过滤失败插件，不能让缺功能的 Bot 继续启动。
-failed_plugins = sorted(
-    name for name in nonebot.get_available_plugin_names()
-    if nonebot.get_plugin(name) is None
-)
-if failed_plugins:
-    raise RuntimeError("插件加载失败，停止启动：" + ", ".join(failed_plugins))
+# 业务包：命令注册在导入时完成，生命周期由 install_lifecycle 登记。
+toolbot = load_toolbot_package()
+toolbot.install_lifecycle(driver)
 
 # 调度器启停由 nonebot-plugin-apscheduler 管理，不再重复注册钩子。
 app = nonebot.get_app()

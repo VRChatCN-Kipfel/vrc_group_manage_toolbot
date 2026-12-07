@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+import pkg_ctx as _pkg_ctx
 from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -740,12 +741,12 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         authorization = ModuleType("services.authorization")
         authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked"), (True, ""), (False, "revoked")])
         authorization.resolve_target = lambda *a: None
-        with patch.dict(sys.modules, {"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
+        with patch.dict(sys.modules, _pkg_ctx.alias({"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
                         "nonebot.params": params, "utils": utils, "utils.VRC": vrc_package,
                         "utils.VRC.vrc_models": sys.modules["offline_vrc.vrc_models"], "services": services,
                         "services.vrc_adapter": guard, "services.message_utils": messages,
-                        "services.authorization": authorization}):
-            spec = importlib.util.spec_from_file_location("offline_group_manager", ROOT / "plugins/group_manager.py")
+                        "services.authorization": authorization})):
+            spec = _pkg_ctx.spec_for("plugins/group_manager.py")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             await module.handle_vrc_2fa(object(), SimpleNamespace(user_id=42),
@@ -828,9 +829,9 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             async def __call__(self, *args):
                 raise AssertionError("arbitrary callable dispatched")
         utils.get_vrc_client = lambda: facade
-        with patch.dict(sys.modules, {"services": package, "services.authorization": authorization,
-                        "utils": utils, "utils.VRC": vrc, "utils.VRC.vrc_models": models}):
-            spec = importlib.util.spec_from_file_location("services.vrc_adapter", ROOT / "services/vrc_adapter.py")
+        with patch.dict(sys.modules, _pkg_ctx.alias({"services": package, "services.authorization": authorization,
+                        "utils": utils, "utils.VRC": vrc, "utils.VRC.vrc_models": models})):
+            spec = _pkg_ctx.spec_for("services/vrc_adapter.py")
             adapter = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = adapter
             spec.loader.exec_module(adapter)
@@ -910,7 +911,7 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             async def authorized(b, e, action, g, operation, *args, **kwargs):
                 return await adapter.call_vrc(b, e, action, g, operation, *args, **kwargs)
             facade.kick_user_from_group = "kick_user_from_group"
-            message_module = sys.modules["services.message_utils"]
+            message_module = _pkg_ctx.load("services/message_utils.py")
             env = {"Bot": object, "MessageEvent": object, "T_State": dict, "Message": object,
                    "CommandArg": lambda: None, "ArgPlainText": lambda: None,
                    "ProtectedMatcher": message_module.ProtectedMatcher, "gkick_cmd": matcher,

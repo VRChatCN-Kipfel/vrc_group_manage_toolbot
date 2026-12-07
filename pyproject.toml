@@ -13,8 +13,14 @@ dependencies = [
     "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3",
 ]
 
+[tool.setuptools]
+# 仓库根即包根；扁平目录里的 data/ config/ tests/ 不参与打包。
+packages = ["plugins", "services", "utils", "utils.VRC"]
+
 [tool.nonebot]
-plugin_dirs = ["plugins"]
+# 包化后 plugins/ 是包内子包，不再是独立插件的扫描目录；
+# 业务包由 bot.py 用 load_toolbot_package 显式加载。
+plugin_dirs = []
 
 [tool.nonebot.adapters]
 nonebot-adapter-onebot = [

@@ -7,8 +7,8 @@ from urllib.parse import quote
 from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
 from .authorization import authorize
 from .message_utils import core_error
-from utils import get_vrc_client
-from utils.VRC.vrc_models import User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry
+from ..utils import get_vrc_client
+from ..utils.VRC.vrc_models import User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry
 
 # No unsupported whole-role-list PUT and no inferred system identity.
 READS = {

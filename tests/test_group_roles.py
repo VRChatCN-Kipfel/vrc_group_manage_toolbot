@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+import pkg_ctx as _pkg_ctx
 from unittest.mock import patch
 import httpx
 
@@ -266,10 +267,21 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         models = ModuleType("utils.VRC.vrc_models")
         for name in ("User", "Group", "Instance", "GroupMember", "GroupRole", "Announcement", "AuditLogEntry"):
             setattr(models, name, object)
-        spec = importlib.util.spec_from_file_location("services.vrc_adapter", ROOT / "services/vrc_adapter.py")
+        # vrc_adapter 用 `from ..utils`，需要包上下文；用真实点分名加载。
+        _pkg = "vrc_group_manage_toolbot"
+        for _name, _sub in ((_pkg, ""), (f"{_pkg}.services", "services"),
+                            (f"{_pkg}.utils", "utils"), (f"{_pkg}.utils.VRC", "utils/VRC")):
+            if _name not in sys.modules:
+                _m = ModuleType(_name)
+                _m.__path__ = [str(ROOT / _sub) if _sub else str(ROOT)]
+                _m.__package__ = _name
+                sys.modules[_name] = _m
+        spec = importlib.util.spec_from_file_location(
+            f"{_pkg}.services.vrc_adapter", ROOT / "services/vrc_adapter.py")
         adapter = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"services": package, "services.authorization": auth, "utils": utils,
-                                     "utils.VRC.vrc_models": models}):
+        with patch.dict(sys.modules, {
+                f"{_pkg}.services": package, f"{_pkg}.services.authorization": auth,
+                f"{_pkg}.utils": utils, f"{_pkg}.utils.VRC.vrc_models": models}):
             spec.loader.exec_module(adapter)
             seen = []
             members = ["grol_other"]
@@ -286,7 +298,7 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
             core = adapter.build_core(facade, auth.authorize)
             core.limits = replace(core.limits, min_interval=.001)
             try:
-                module = sys.modules["services.group_roles"]
+                module = _pkg_ctx.load("services/group_roles.py")
                 service = module.RoleService(core)
                 source = core.source(self.bot, self.event)
                 plan = await service.prepare(source, "grp_test", "usr_test", "Target", "add")

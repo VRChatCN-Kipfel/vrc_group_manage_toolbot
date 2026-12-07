@@ -8,13 +8,13 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, PrivateMessageEv
 from nonebot.params import CommandArg
 from nonebot.typing import T_State
 
-from utils import get_vrc_client
-from services.authorization import authorize
-from services.group_target import resolve_group_target
-from services.vrc_adapter import call_vrc
-from services.group_config import group_config_store
-from services.message_utils import authorize_bounded, format_success, format_error, send_long_message
-from services.global_config import global_config
+from ..utils import get_vrc_client
+from ..services.authorization import authorize
+from ..services.group_target import resolve_group_target
+from ..services.vrc_adapter import call_vrc
+from ..services.group_config import group_config_store
+from ..services.message_utils import authorize_bounded, format_success, format_error, send_long_message
+from ..services.global_config import global_config
 
 
 # ── bindgroup ──
@@ -167,7 +167,7 @@ async def handle_group_increase(bot: Bot, event: NoticeEvent):
         member_info = await bot.get_group_member_info(group_id=event.group_id, user_id=event.user_id)
         nickname = member_info.get("card") or member_info.get("nickname") or "新成员"
 
-        from services.user_binding import user_binding_store
+        from ..services.user_binding import user_binding_store
         binding = user_binding_store.get_by_qq(user_id)
         vrc_name = binding.vrc_display_name if binding else "未绑定"
 

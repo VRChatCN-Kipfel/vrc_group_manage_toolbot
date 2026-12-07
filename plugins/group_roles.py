@@ -3,10 +3,10 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, Message
 from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
-from services.group_target import resolve_group_target, split_target
-from services.message_utils import ProtectedMatcher, authorize_bounded, send_long_message
-from services.vrc_adapter import get_vrc_core
-from services.group_roles import RoleService, RoleError
+from ..services.group_target import resolve_group_target, split_target
+from ..services.message_utils import ProtectedMatcher, authorize_bounded, send_long_message
+from ..services.vrc_adapter import get_vrc_core
+from ..services.group_roles import RoleService, RoleError
 
 
 grole_cmd = on_command("grole", priority=5, block=True)

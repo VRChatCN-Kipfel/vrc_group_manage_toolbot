@@ -8,12 +8,12 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
 
-from utils import get_vrc_client, check_vrc_auth
-from services.vrc_adapter import call_vrc
-from services.authorization import authorize
-from services.user_binding import user_binding_store, BindingRecord
-from services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
-from services.global_config import global_config
+from ..utils import get_vrc_client, check_vrc_auth
+from ..services.vrc_adapter import call_vrc
+from ..services.authorization import authorize
+from ..services.user_binding import user_binding_store, BindingRecord
+from ..services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
+from ..services.global_config import global_config
 
 
 def generate_verify_code(length: int = 6) -> str:

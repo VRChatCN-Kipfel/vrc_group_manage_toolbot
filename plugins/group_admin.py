@@ -3,13 +3,13 @@ from nonebot.adapters.onebot.v11 import Bot, MessageEvent, Message
 from nonebot.params import CommandArg, ArgPlainText
 from nonebot.typing import T_State
 from typing import Optional
-from utils.VRC.vrc_models import page_view
+from ..utils.VRC.vrc_models import page_view
 
-from utils import get_vrc_client, ensure_vrc_auth
-from services.vrc_adapter import call_vrc, prepare_confirmation
-from services.authorization import authorize
-from services.group_target import resolve_group_target, split_target
-from services.message_utils import authorize_bounded, ProtectedMatcher, format_success, format_error, send_long_message
+from ..utils import get_vrc_client, ensure_vrc_auth
+from ..services.vrc_adapter import call_vrc, prepare_confirmation
+from ..services.authorization import authorize
+from ..services.group_target import resolve_group_target, split_target
+from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_success, format_error, send_long_message
 
 
 async def require_auth(matcher, client=None):

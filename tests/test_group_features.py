@@ -1,3 +1,4 @@
+import pkg_ctx as _pkg_ctx
 """Pure offline target fact matrix; production lookup policy is not simulated."""
 import importlib.util
 from pathlib import Path
@@ -5,7 +6,7 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("offline_group_target", ROOT / "services/group_target.py")
+spec = _pkg_ctx.spec_for("services/group_target.py")
 targets = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = targets
 spec.loader.exec_module(targets)
@@ -58,18 +59,20 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
         auth.resolve_target = lambda event: "grp_default"
         adapter = ModuleType("services.vrc_adapter")
         adapter.call_vrc = AsyncMock(return_value=(True, [{"id": "grp_resolved", "shortCode": "ABC", "discriminator": "1234"}], None))
-        live_spec = importlib.util.spec_from_file_location("services.group_target", ROOT / "services/group_target.py")
+        live_spec = _pkg_ctx.spec_for("services/group_target.py")
         live = importlib.util.module_from_spec(live_spec)
-        messages_spec = importlib.util.spec_from_file_location("services.message_utils", ROOT / "services/message_utils.py")
+        messages_spec = _pkg_ctx.spec_for("services/message_utils.py")
         messages = importlib.util.module_from_spec(messages_spec)
-        messages_spec.loader.exec_module(messages)
-        self.addAsyncCleanup(messages.close_deliveries)
-        with patch.dict(sys.modules, {"services": package, "services.authorization": auth, "services.vrc_adapter": adapter, "services.group_target": live, "services.message_utils": messages}):
+        # 替身须先就位再加载，否则 message_utils 会导入真实 authorization
+        # 并连带 require 真 OBLP。
+        with patch.dict(sys.modules, _pkg_ctx.alias({"services": package, "services.authorization": auth, "services.vrc_adapter": adapter, "services.group_target": live, "services.message_utils": messages})):
+            messages_spec.loader.exec_module(messages)
+            self.addAsyncCleanup(messages.close_deliveries)
             live_spec.loader.exec_module(live)
             bot, event = object(), SimpleNamespace(user_id=42, group_id=7)
             tree = ast.parse((ROOT / "plugins/group_admin.py").read_text(encoding="utf-8"))
             function = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "select_target")
-            ns = {"resolve_group_target": live.resolve_group_target, "split_target": live.split_target, "authorize_bounded": messages.authorize_bounded}
+            ns = {"__name__": "vrc_group_manage_toolbot.plugins.group_admin", "__package__": "vrc_group_manage_toolbot.plugins", "resolve_group_target": live.resolve_group_target, "split_target": live.split_target, "authorize_bounded": messages.authorize_bounded}
             exec(compile(ast.Module(body=[function], type_ignores=[]), "target-entry", "exec"), ns)
             selector = ns["select_target"]
             matcher = SimpleNamespace(finish=AsyncMock(side_effect=RuntimeError("finished")))
@@ -79,7 +82,7 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(auth.authorize.call_args.kwargs, {"target_group_id": "grp_resolved"})
             manager_tree = ast.parse((ROOT / "plugins/group_manager.py").read_text(encoding="utf-8"))
             manager_function = next(n for n in manager_tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "canonical_target")
-            manager_ns = {}
+            manager_ns = {"__name__": "vrc_group_manage_toolbot.plugins.group_manager", "__package__": "vrc_group_manage_toolbot.plugins"}
             exec(compile(ast.Module(body=[manager_function], type_ignores=[]), "instances-target", "exec"), manager_ns)
             self.assertEqual(await manager_ns["canonical_target"](bot, event, "https://vrc.group/ABC.1234"), "grp_resolved")
             adapter.call_vrc.reset_mock()
@@ -103,7 +106,7 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
             async def bind_call(*args, **kwargs):
                 return True, SimpleNamespace(id="grp_resolved"), None
             auth.authorize.reset_mock()
-            ns = {"resolve_group_target": live.resolve_group_target, "authorize_bounded": messages.authorize_bounded,
+            ns = {"__name__": "vrc_group_manage_toolbot.plugins.group_admin", "__package__": "vrc_group_manage_toolbot.plugins", "resolve_group_target": live.resolve_group_target, "authorize_bounded": messages.authorize_bounded,
                   "call_vrc": AsyncMock(side_effect=bind_call), "group_config_store": store,
                   "GroupMessageEvent": type(event), "bindgroup_cmd": matcher,
                   "format_success": lambda x: x, "format_error": lambda x: x}
@@ -168,7 +171,7 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
             async def instance_hang(*a, **k):
                 await asyncio.Event().wait()
             auth.authorize.side_effect = instance_hang
-            instance_ns = {"group_instances": raw_matcher, "ProtectedMatcher": lambda *a: raw_matcher,
+            instance_ns = {"__name__": "vrc_group_manage_toolbot.plugins.group_manager", "__package__": "vrc_group_manage_toolbot.plugins", "group_instances": raw_matcher, "ProtectedMatcher": lambda *a: raw_matcher,
                 "canonical_target": AsyncMock(return_value="grp_resolved"),
                 "authorize_bounded": messages.authorize_bounded, "get_vrc_client": client_factory}
             exec(compile(ast.Module(body=[function], type_ignores=[]), "instances-entry", "exec"), instance_ns)
@@ -211,12 +214,14 @@ class GroupTargetTests(unittest.IsolatedAsyncioTestCase):
         auth.resolve_target = lambda event: None
         adapter = ModuleType("services.vrc_adapter")
         adapter.call_vrc = AsyncMock(return_value=(True, [], None))
-        spec = importlib.util.spec_from_file_location("services.message_utils", ROOT / "services/message_utils.py")
+        spec = _pkg_ctx.spec_for("services/message_utils.py")
         messages = importlib.util.module_from_spec(spec); spec.loader.exec_module(messages)
-        spec = importlib.util.spec_from_file_location("services.group_target", ROOT / "services/group_target.py")
+        spec = _pkg_ctx.spec_for("services/group_target.py")
         live = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"services": package, "services.authorization": auth,
-            "services.vrc_adapter": adapter, "services.message_utils": messages, "services.group_target": live}):
+        with patch.dict(sys.modules, _pkg_ctx.alias({
+                "services": package, "services.authorization": auth,
+                "services.vrc_adapter": adapter, "services.message_utils": messages,
+                "services.group_target": live})):
             spec.loader.exec_module(live)
             bot, event = object(), SimpleNamespace(user_id=42, group_id=7)
             for hot in (False, True):
@@ -447,8 +452,8 @@ class GroupPageTests(unittest.TestCase):
             sent.append((method,path,kwargs))
             return httpx.Response(200,json=[{"id":str(i),"groupId":"grp_fixed","userId":"usr_"+str(i)} for i in range(count[0])])
         facade=SimpleNamespace(auth=Port(),send_once=send)
-        with patch.dict(sys.modules,{"services":package,"services.authorization":auth,"utils":utils,"utils.VRC":vrc}):
-            spec=importlib.util.spec_from_file_location("services.vrc_adapter",ROOT/"services/vrc_adapter.py")
+        with patch.dict(sys.modules,_pkg_ctx.alias({"services":package,"services.authorization":auth,"utils":utils,"utils.VRC":vrc})):
+            spec=_pkg_ctx.spec_for("services/vrc_adapter.py")
             adapter=importlib.util.module_from_spec(spec);sys.modules[spec.name]=adapter;spec.loader.exec_module(adapter)
             adapter._core=adapter.build_core(facade,auth.authorize)
             adapter._core.limits=__import__("dataclasses").replace(adapter._core.limits,min_interval=.001)

@@ -4,9 +4,9 @@ from nonebot import on_command
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.params import CommandArg
 
-from services.authorization import ACTIONS, authorize
-from services.group_config import COMMAND_DEFAULTS, group_config_store
-from services.message_utils import send_long_message
+from ..services.authorization import ACTIONS, authorize
+from ..services.group_config import COMMAND_DEFAULTS, group_config_store
+from ..services.message_utils import send_long_message
 
 config_cmd = on_command("bot", priority=5, block=True)
 LEGACY_ACTIONS = {"permission", "settemppermission", "cleartemppermission", "temppermissions", "blacklist"}
