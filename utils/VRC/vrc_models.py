@@ -275,6 +275,25 @@ class InstanceShortName(BaseModel):
         return f"https://vrch.at/{self.token}"
 
 
+class GroupPost(BaseModel):
+    """群帖。id 是 NotificationID，编辑与删除都用它，与群公告的 announcement 是两套。"""
+    id: str
+    groupId: str
+    title: str = ""
+    text: str = ""
+    visibility: Optional[str] = None  # group | public
+    roleIds: List[str] = []
+    authorId: Optional[str] = None
+    editorId: Optional[str] = None
+    imageId: Optional[str] = None
+    imageUrl: Optional[str] = None
+    createdAt: Optional[str] = None
+    updatedAt: Optional[str] = None
+
+    class Config:
+        extra = "allow"
+
+
 class JoinRequest(BaseModel):
     userId: str
     created_at: Optional[str] = None

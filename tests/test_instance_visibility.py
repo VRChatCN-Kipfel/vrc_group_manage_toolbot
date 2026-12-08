@@ -258,5 +258,84 @@ class InstanceAnnouncementContractTests(unittest.TestCase):
         self.assertEqual(captured["gkick__kick_user_from_group"].rejected_statuses, ())
 
 
+class GroupPostContractTests(unittest.TestCase):
+    """群帖：官方明确说 createGroupAnnouncement 会清空原公告，正统做法是 posts。"""
+
+    def setUp(self):
+        authorization = ModuleType(f"{_pkg_ctx.PKG}.services.authorization")
+        async def authorize(*args, **kwargs):
+            raise AssertionError("contract tests must not authorize")
+        authorization.authorize = authorize
+        utils = ModuleType(f"{_pkg_ctx.PKG}.utils")
+        utils.get_vrc_client = lambda: None
+        self.patch = patch.dict(sys.modules, {
+            f"{_pkg_ctx.PKG}.services.authorization": authorization,
+            f"{_pkg_ctx.PKG}.utils": utils,
+        })
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def test_post_transport_builds_full_body(self):
+        """CreateGroupPostRequest 四字段必填；update 复用同一 schema。"""
+        path, kwargs = self.adapter._transport("create_group_post", {
+            "group_id": "grp_a", "title": "T", "text": "X",
+            "visibility": "public", "notify": True, "role_ids": ["grol_r"],
+        })
+        self.assertEqual(path, "/groups/grp_a/posts")
+        self.assertEqual(kwargs["json"], {
+            "title": "T", "text": "X", "visibility": "public",
+            "sendNotification": True, "roleIds": ["grol_r"],
+        })
+        # 不传 roleIds 时不应凭空补空数组。
+        _, bare = self.adapter._transport("create_group_post", {
+            "group_id": "grp_a", "title": "T", "text": "X",
+            "visibility": "group", "notify": False, "role_ids": [],
+        })
+        self.assertNotIn("roleIds", bare["json"])
+
+    def test_update_and_delete_targets_post_id(self):
+        path, _ = self.adapter._transport("update_group_post", {
+            "group_id": "grp_a", "post_id": "not_1", "title": "T", "text": "X",
+            "visibility": "group", "notify": False, "role_ids": [],
+        })
+        self.assertEqual(path, "/groups/grp_a/posts/not_1")
+        path, _ = self.adapter._transport("delete_group_post", {
+            "group_id": "grp_a", "post_id": "not_1"})
+        self.assertEqual(path, "/groups/grp_a/posts/not_1")
+
+    def test_validation_enforces_schema_constraints(self):
+        validate = self.adapter._validate
+        good = {"group_id": "grp_a", "title": "T", "text": "X",
+                "visibility": "public", "notify": False}
+        self.assertTrue(validate("create_group_post", good))
+        # visibility 只有两个取值。
+        self.assertFalse(validate("create_group_post", {**good, "visibility": "friends"}))
+        # title/text 有 minLength 1。
+        self.assertFalse(validate("create_group_post", {**good, "title": ""}))
+        self.assertFalse(validate("create_group_post", {**good, "text": ""}))
+        # sendNotification 必须是布尔。
+        self.assertFalse(validate("create_group_post", {**good, "notify": "true"}))
+        # post_id 必须是 not_ 前缀，不能拿公告 ID 或角色 ID 混用。
+        self.assertFalse(validate("delete_group_post", {"group_id": "grp_a", "post_id": "grol_x"}))
+        self.assertFalse(validate("delete_group_post", {"group_id": "grp_a", "post_id": "not-1"}))
+
+    def test_posts_response_is_paged_object_not_array(self):
+        """GroupPostsResponse 是 {posts, total}，不是裸数组。"""
+        wrapped = httpx.Response(200, json={
+            "posts": [{"id": "not_1", "groupId": "grp_a", "title": "T", "text": "X",
+                       "visibility": "public"}],
+            "total": 1,
+        })
+        parsed = self.adapter._parse("get_group_posts", [models.GroupPost], wrapped)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].id, "not_1")
+        for broken in ({"posts": [], "total": "1"}, {"posts": {}, "total": 0}, []):
+            with self.subTest(broken=broken):
+                with self.assertRaises(self.adapter.ProtocolError):
+                    self.adapter._parse("get_group_posts", [models.GroupPost],
+                                        httpx.Response(200, json=broken))
+
+
 if __name__ == "__main__":
     unittest.main()

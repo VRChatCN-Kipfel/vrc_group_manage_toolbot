@@ -266,7 +266,7 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         utils = ModuleType("utils"); utils.get_vrc_client = lambda: None
         models = ModuleType("utils.VRC.vrc_models")
         for name in ("User", "Group", "Instance", "GroupMember", "GroupRole", "Announcement",
-                     "AuditLogEntry", "InstanceShortName"):
+                     "AuditLogEntry", "InstanceShortName", "GroupPost"):
             setattr(models, name, object)
         # vrc_adapter 用 `from ..utils`，需要包上下文；用真实点分名加载。
         _pkg = "vrc_group_manage_toolbot"

@@ -16,7 +16,7 @@ from .cookie_store import CookieStore
 from .vrc_config import VRCConfig
 from .vrc_models import (
     User, Instance, Group, World,
-    GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry,
+    GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry, GroupPost,
 )
 
 
@@ -174,6 +174,43 @@ class VRCClient:
     async def get_instance_short_name(self, world_id: str, instance_id: str) -> dict:
         return await self._request(
             "GET", f"/instances/{world_id}:{instance_id}/shortName",
+        )
+
+    async def get_group_posts(self, group_id: str, n: int = 20, offset: int = 0,
+                              *, public_only=None) -> List["GroupPost"]:
+        # GroupPostsResponse wraps the page in {posts, total}; not a bare list.
+        response = await self._request(
+            "GET", f"/groups/{group_id}/posts",
+            params={"n": n, "offset": offset,
+                    **({"publicOnly": public_only} if public_only is not None else {})},
+        )
+        return [GroupPost(**item) for item in response["posts"]]
+
+    async def create_group_post(self, group_id: str, title: str, text: str,
+                                visibility: str, send_notification: bool = False,
+                                role_ids=None) -> "GroupPost":
+        body = {"title": title, "text": text, "visibility": visibility,
+                "sendNotification": send_notification}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        response = await self._request("POST", f"/groups/{group_id}/posts", json=body)
+        return GroupPost(**response)
+
+    async def update_group_post(self, group_id: str, post_id: str, title: str, text: str,
+                                visibility: str, send_notification: bool = False,
+                                role_ids=None) -> "GroupPost":
+        # update 复用 CreateGroupPostRequest，四个字段都必须给全。
+        body = {"title": title, "text": text, "visibility": visibility,
+                "sendNotification": send_notification}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        response = await self._request(
+            "PUT", f"/groups/{group_id}/posts/{post_id}", json=body)
+        return GroupPost(**response)
+
+    async def delete_group_post(self, group_id: str, post_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/posts/{post_id}",
         )
 
     async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:

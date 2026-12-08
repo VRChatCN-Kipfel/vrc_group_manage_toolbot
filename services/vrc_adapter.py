@@ -9,7 +9,8 @@ from .authorization import authorize
 from .message_utils import core_error
 from ..utils import get_vrc_client
 from ..utils.VRC.vrc_models import (
-    User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry, InstanceShortName,
+    User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry,
+    InstanceShortName, GroupPost,
 )
 
 # No unsupported whole-role-list PUT and no inferred system identity.
@@ -28,6 +29,7 @@ READS = {
     "get_current_user": ({"vrcCheck"}, User, False),
     "search_groups_strict": ({"group_lookup"}, [Group], False),
     "get_instance_short_name": ({"ians"}, InstanceShortName, False),
+    "get_group_posts": ({"gposts"}, [GroupPost], True),
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
@@ -41,6 +43,9 @@ WRITES = {
     "delete_group_announcement": ("gdelannounce", "success"),
     # 房内公告：调用者必须人在该实例内，403 有两种成因，见 _parse 与插件层说明。
     "create_instance_announcement": ("ians", "instance_announcement"),
+    "create_group_post": ("gpost", GroupPost),
+    "update_group_post": ("gpost_edit", GroupPost),
+    "delete_group_post": ("gpost_del", "success"),
 }
 _core = None
 
@@ -80,6 +85,19 @@ def _transport(name, p):
         if name == "get_instance_short_name":
             return base + "/shortName", {}
         return base + "/announce", {"json": {"title": p["title"], "message": p["message"]}}
+    if name == "get_group_posts":
+        return group + "/posts", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0),
+                                             **({"publicOnly": p["public_only"]} if "public_only" in p else {})}}
+    if name in {"create_group_post", "update_group_post"}:
+        body = {"title": p["title"], "text": p["text"], "visibility": p["visibility"],
+                "sendNotification": p["notify"]}
+        # 空 roleIds 表示不限角色，不传；传空数组含义不明确。
+        if p.get("role_ids"): body["roleIds"] = list(p["role_ids"])
+        if name == "create_group_post":
+            return group + "/posts", {"json": body}
+        return group + "/posts/" + quote(p["post_id"], safe=""), {"json": body}
+    if name == "delete_group_post":
+        return group + "/posts/" + quote(p["post_id"], safe=""), {}
     raise ValueError("unsupported operation")
 
 
@@ -102,12 +120,19 @@ PARAMS = {
     "delete_group_announcement": ("group_id", "announcement_id"),
     "create_instance_announcement": ("world_id", "instance_id", "title", "message"),
     "get_instance_short_name": ("world_id", "instance_id"),
+    "get_group_posts": ("group_id", "n", "offset", "public_only"),
+    # update 复用同一个 CreateGroupPostRequest（四个字段全必填），故与 create 同参。
+    "create_group_post": ("group_id", "title", "text", "visibility", "notify", "role_ids"),
+    "update_group_post": ("group_id", "post_id", "title", "text", "visibility", "notify", "role_ids"),
+    "delete_group_post": ("group_id", "post_id"),
 }
 
 
 def _validate(name, p):
     if set(p) - set(PARAMS[name]): return False
-    required = set(PARAMS[name]) - {"n", "offset", "target_qq_group_id", "sort", "roleId", "blocked"}
+    required = set(PARAMS[name]) - {
+        "n", "offset", "target_qq_group_id", "sort", "roleId", "blocked", "public_only", "role_ids",
+    }
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
     if not required <= set(p): return False
@@ -116,6 +141,17 @@ def _validate(name, p):
         # 这里 worldId 与 instanceId 分开传入；instanceId 不含 worldId 前缀。
         if not _id(p.get("world_id"), "wrld_"): return False
         if not isinstance(p.get("instance_id"), str) or not re.fullmatch(r"[A-Za-z0-9~_()=-]{1,512}", p["instance_id"]): return False
+    if name in {"create_group_post", "update_group_post"}:
+        # CreateGroupPostRequest: title/text 有 minLength 1，visibility 与
+        # sendNotification 必填。update 复用同一 schema，故四个字段都要给。
+        if not isinstance(p["title"], str) or not 1 <= len(p["title"]) <= 256: return False
+        if not isinstance(p["text"], str) or not 1 <= len(p["text"]) <= 8000: return False
+        if p["visibility"] not in {"group", "public"}: return False
+        if type(p["notify"]) is not bool: return False
+        if "role_ids" in p and (not isinstance(p["role_ids"], list) or len(p["role_ids"]) > 100
+                or any(not _id(x, "grol_") for x in p["role_ids"])): return False
+    if "post_id" in p and not _id(p["post_id"], "not_"): return False
+    if "public_only" in p and type(p["public_only"]) is not bool: return False
     for key in ("group_id", "user_id"):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
     if name == "get_instance" and (not isinstance(p.get("instance_id"), str)
@@ -126,6 +162,10 @@ def _validate(name, p):
     if "roleId" in p and not _id(p["roleId"], "grol_"): return False
     if "blocked" in p and type(p["blocked"]) is not bool: return False
     for key in ("title", "text", "announcement_id"):
+        # 群帖的 title/text 由上面的 post 分支按 minLength 1 单独校验，
+        # 这里只覆盖群公告与按ID删除的旧参数。
+        if name in {"create_group_post", "update_group_post"} and key in ("title", "text"):
+            continue
         if key in p and (not isinstance(p[key], str) or not p[key] or len(p[key]) > 8000): return False
     if "message" in p and (not isinstance(p["message"], str) or not p["message"] or len(p["message"]) > 8000): return False
     if name in {"respond_join_request", "reject_join_request"}:
@@ -170,6 +210,12 @@ def _parse(name, model, response):
                 or type(data.get("total")) is not int):
             raise ProtocolError()
         data = data["results"]
+    if name == "get_group_posts":
+        # GroupPostsResponse is {posts: [...], total: int}, not a bare list.
+        if (not isinstance(data, dict) or not isinstance(data.get("posts"), list)
+                or type(data.get("total")) is not int):
+            raise ProtocolError()
+        data = data["posts"]
     if isinstance(model, list):
         if not isinstance(data, list): raise ProtocolError()
         return [model[0](**item) for item in data]
@@ -206,7 +252,8 @@ def build_core(client, authorization=authorize):
                "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
                "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
                "create_group_announcement": "POST", "delete_group_announcement": "DELETE",
-               "create_instance_announcement": "POST"}
+               "create_instance_announcement": "POST",
+               "create_group_post": "POST", "update_group_post": "PUT", "delete_group_post": "DELETE"}
     for name, (action, model) in WRITES.items():
         core.register_operation(OperationSpec(action.lower() + "__" + name, action, methods[name],
             lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),

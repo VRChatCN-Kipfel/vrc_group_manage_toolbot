@@ -640,3 +640,202 @@ async def handle_iannounce_confirm(bot: Bot, event: MessageEvent, state: T_State
         await iannounce_cmd.finish(_INSTANCE_403_HINT)
     else:
         await iannounce_cmd.finish(format_error(error or "房内公告未发送"))
+
+
+# ── 群帖（posts） ──
+# 官方规范明确指出 createGroupAnnouncement 会清空原有公告，正统做法是用 posts。
+# 群帖的 id 是 notificationId（not_ 前缀），与群公告不是同一套标识。
+
+gposts_cmd = on_command("gposts", priority=5, block=True)
+
+
+@gposts_cmd.handle()
+async def handle_gposts(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    gposts_cmd = ProtectedMatcher(globals()["gposts_cmd"], bot, event, "gposts")
+    group_id, text = await select_target(bot, event, gposts_cmd, "gposts", args.extract_plain_text().strip())
+    gposts_cmd.target = group_id
+    try:
+        page, contains, options = parse_page_options(text)
+    except ValueError as error:
+        await gposts_cmd.finish(str(error))
+        return
+    public_only = None
+    if "public_only=" in text:
+        public_only = "public_only=true" in text
+        options["public_only"] = public_only
+    await require_auth(gposts_cmd)
+    success, data, error = await call_authorized(bot, event, "gposts", group_id,
+        get_vrc_client().get_group_posts, group_id, n=20, offset=(page-1)*20,
+        **({"public_only": public_only} if public_only is not None else {}))
+    if not success:
+        await gposts_cmd.finish(format_error(error or "获取群帖失败"))
+        return
+    if not data:
+        await gposts_cmd.finish("该群当前没有帖子。")
+        return
+    view = page_view(data, page, 20, contains=contains, scope="远端帖子当前页")
+    msg = f"群帖，第{page}页\n"
+    for post in view.items:
+        visibility = "公开" if post.visibility == "public" else "群内"
+        msg += f"• {post.title}（{visibility}）\n  {post.id}\n"
+        if post.createdAt:
+            msg += f"  {post.createdAt}\n"
+    msg += page_footer(view, "gposts", group_id, contains, options)
+    await send_long_message(gposts_cmd, msg)
+
+
+gpost_cmd = on_command("gpost", priority=5, block=True)
+
+
+@gpost_cmd.handle()
+async def handle_gpost_pre(bot: Bot, event: MessageEvent, state: T_State,
+                           args: Message = CommandArg()):
+    gpost_cmd = ProtectedMatcher(globals()["gpost_cmd"], bot, event, "gpost")
+    group_id, text = await select_target(bot, event, gpost_cmd, "gpost", args.extract_plain_text().strip())
+    gpost_cmd.target = group_id
+    # 可选修饰：public / notify / role=grol_xxx
+    visibility, notify, role_ids, rest = "group", False, [], []
+    for token in text.split():
+        if token == "public":
+            visibility = "public"
+        elif token == "notify":
+            notify = True
+        elif token.startswith("role=") and token[5:]:
+            role_ids.append(token[5:])
+        else:
+            rest.append(token)
+    lines = "\n".join(rest).split("\n", 1)
+    title = lines[0].strip()
+    body = lines[1].strip() if len(lines) > 1 else ""
+    if not title:
+        await gpost_cmd.finish(format_error(
+            "请提供帖子标题",
+            "用法: #gpost [群目标] [public] [notify] [role=grol_x] <标题>\n<内容>"))
+    if not body:
+        await gpost_cmd.finish(format_error("请提供帖子正文（标题后换行）"))
+    state.update(group_id=group_id, title=title, text=body,
+                 visibility=visibility, notify=notify, role_ids=role_ids)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "gpost", group_id, "create_group_post",
+        group_id, title, body, visibility, notify, role_ids)
+    scope = "全群成员" if visibility == "group" else "公开可见"
+    await gpost_cmd.send(
+        f"目标 VRChat 群：{group_id}\n可见范围：{scope}\n"
+        f"{'发送成员通知' if notify else '不发送通知'}\n标题：{title}\n内容：{body}"
+    )
+
+
+@gpost_cmd.got("confirm",
+               prompt="⚠️ 将在群组主页发布此帖子。回复 'yes' 确认，其他任意键取消")
+async def handle_gpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                               confirm: str = ArgPlainText()):
+    gpost_cmd = ProtectedMatcher(globals()["gpost_cmd"], bot, event, "gpost")
+    gpost_cmd.target = state["group_id"]
+    if confirm.strip().lower() != "yes":
+        await gpost_cmd.finish("操作已取消")
+    allowed, error_msg = await authorize(bot, event, "gpost", expected_group_id=state["group_id"])
+    if not allowed:
+        await gpost_cmd.finish(error_msg)
+    await require_auth(gpost_cmd)
+    success, post, error = await call_authorized(bot, event, "gpost", state["group_id"],
+        get_vrc_client().create_group_post,
+        state["group_id"], state["title"], state["text"], state["visibility"],
+        state["notify"], state["role_ids"],
+        _confirmation=state.get("confirmation_proof"))
+    if success and post:
+        await gpost_cmd.finish(format_success(f"帖子已发布：{post.title}\n{post.id}"))
+    else:
+        await gpost_cmd.finish(format_error(error or "发帖失败"))
+
+
+geditpost_cmd = on_command("geditpost", priority=5, block=True)
+
+
+@geditpost_cmd.handle()
+async def handle_geditpost_pre(bot: Bot, event: MessageEvent, state: T_State,
+                               args: Message = CommandArg()):
+    geditpost_cmd = ProtectedMatcher(globals()["geditpost_cmd"], bot, event, "gpost_edit")
+    group_id, text = await select_target(bot, event, geditpost_cmd, "gpost_edit", args.extract_plain_text().strip())
+    geditpost_cmd.target = group_id
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        await geditpost_cmd.finish(format_error(
+            "参数不足", "用法: #geditpost [群目标] <帖子ID> <标题>\n<内容>"))
+    post_id, rest = parts[0], parts[1]
+    if not post_id.startswith("not_"):
+        await geditpost_cmd.finish(format_error("帖子 ID 格式无效", "应以 not_ 开头，取自 #gposts"))
+    lines = rest.split("\n", 1)
+    title = lines[0].strip()
+    body = lines[1].strip() if len(lines) > 1 else ""
+    if not title or not body:
+        await geditpost_cmd.finish(format_error("标题与正文都不能为空",
+                                                "update 接口要求四个字段齐全，无法只改其一"))
+    state.update(group_id=group_id, post_id=post_id, title=title, text=body)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "gpost_edit", group_id, "update_group_post",
+        group_id, post_id, title, body, "group", False, [])
+    await geditpost_cmd.send(
+        f"目标 VRChat 群：{group_id}\n帖子：{post_id}\n标题：{title}\n内容：{body}")
+
+
+@geditpost_cmd.got("confirm",
+                   prompt="⚠️ 将覆盖该帖子内容。回复 'yes' 确认，其他任意键取消")
+async def handle_geditpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                   confirm: str = ArgPlainText()):
+    geditpost_cmd = ProtectedMatcher(globals()["geditpost_cmd"], bot, event, "gpost_edit")
+    geditpost_cmd.target = state["group_id"]
+    if confirm.strip().lower() != "yes":
+        await geditpost_cmd.finish("操作已取消")
+    allowed, error_msg = await authorize(bot, event, "gpost_edit", expected_group_id=state["group_id"])
+    if not allowed:
+        await geditpost_cmd.finish(error_msg)
+    await require_auth(geditpost_cmd)
+    success, post, error = await call_authorized(bot, event, "gpost_edit", state["group_id"],
+        get_vrc_client().update_group_post,
+        state["group_id"], state["post_id"], state["title"], state["text"],
+        "group", False, [],
+        _confirmation=state.get("confirmation_proof"))
+    if success and post:
+        await geditpost_cmd.finish(format_success(f"帖子已更新：{post.title}"))
+    else:
+        await geditpost_cmd.finish(format_error(error or "编辑失败"))
+
+
+gdelpost_cmd = on_command("gdelpost", priority=5, block=True)
+
+
+@gdelpost_cmd.handle()
+async def handle_gdelpost_pre(bot: Bot, event: MessageEvent, state: T_State,
+                              args: Message = CommandArg()):
+    gdelpost_cmd = ProtectedMatcher(globals()["gdelpost_cmd"], bot, event, "gpost_del")
+    group_id, text = await select_target(bot, event, gdelpost_cmd, "gpost_del", args.extract_plain_text().strip())
+    gdelpost_cmd.target = group_id
+    post_id = text.strip()
+    if not post_id.startswith("not_"):
+        await gdelpost_cmd.finish(format_error("帖子 ID 格式无效", "应以 not_ 开头，取自 #gposts"))
+    state.update(group_id=group_id, post_id=post_id)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "gpost_del", group_id, "delete_group_post", group_id, post_id)
+    await gdelpost_cmd.send(f"目标 VRChat 群：{group_id}\n将删除帖子：{post_id}")
+
+
+@gdelpost_cmd.got("confirm",
+                  prompt="⚠️ 删除不可恢复。回复 'yes' 确认，其他任意键取消")
+async def handle_gdelpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                  confirm: str = ArgPlainText()):
+    gdelpost_cmd = ProtectedMatcher(globals()["gdelpost_cmd"], bot, event, "gpost_del")
+    gdelpost_cmd.target = state["group_id"]
+    if confirm.strip().lower() != "yes":
+        await gdelpost_cmd.finish("操作已取消")
+    allowed, error_msg = await authorize(bot, event, "gpost_del", expected_group_id=state["group_id"])
+    if not allowed:
+        await gdelpost_cmd.finish(error_msg)
+    await require_auth(gdelpost_cmd)
+    success, data, error = await call_authorized(bot, event, "gpost_del", state["group_id"],
+        get_vrc_client().delete_group_post,
+        state["group_id"], state["post_id"],
+        _confirmation=state.get("confirmation_proof"))
+    if success:
+        await gdelpost_cmd.finish(format_success(f"帖子已删除：{state['post_id']}"))
+    else:
+        await gdelpost_cmd.finish(format_error(error or "删除失败"))
