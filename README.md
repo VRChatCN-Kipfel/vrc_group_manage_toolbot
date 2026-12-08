@@ -1,0 +1,342 @@
+# VRC Group Manage ToolBot
+
+基于 NoneBot2 + OneBot V11 的 QQ Bot，用于通过 QQ 管理 VRChat 群组。
+
+> **授权迁移提示：** 当前权限由 LuckPerms 0.2.3 接入层管理，旧数字等级和本地名单不自动迁移。上线前按 [配置指南](CONFIG_GUIDE.md) 显式授予业务节点；没有节点授权时拒绝。
+
+## 功能概览
+
+| 模块 | 命令数 | 说明 |
+|------|--------|------|
+| 查询 | 2 | 用户位置、群实例 |
+| 群管理 | 12 | 成员/角色/公告/审核/封禁管理 |
+| 用户绑定 | 5 | QQ↔VRChat 账号绑定与查询 |
+| 群组绑定 | 1 | QQ 群与 VRChat 群组绑定管理 |
+| 系统 | 3 | 登录、两步验证、Cookie 直登 |
+
+---
+
+## 安装
+
+本仓库本身是一个 NoneBot 插件包（仓库根即包根，含 `__init__.py`）。三种使用方式按需选择。
+
+### 方式一：nb-cli 安装（推荐）
+
+在**你的 NoneBot 项目目录**下执行，`nb-cli` 会自动装好依赖并写入加载列表：
+
+```bash
+# 从 git 安装（指定分支）
+nb plugin install -- "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
+
+# 或从本地路径安装（可继续改代码）
+nb plugin install -- "-e" "/path/to/vrc_group_manage_toolbot"
+```
+
+`--` 之后的参数会原样透传给 pip。安装完成后，宿主仍需在 `bot.py` 中
+`nonebot.load_plugin("vrc_group_manage_toolbot")`，或在 `pyproject.toml` 的
+`[tool.nonebot.plugins]` 里声明。
+
+### 方式二：pip 安装
+
+```bash
+pip install "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
+# 或本地可编辑安装
+pip install -e /path/to/vrc_group_manage_toolbot
+```
+
+依赖由包的 `pyproject.toml` 声明，pip 会自动安装（含 OBLP）。
+
+### 方式三：作为 git 子模块引入
+
+适合需要跟随上游更新、或与其他自研插件共存的场景：
+
+```bash
+git submodule add -b master \
+  https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git \
+  vrc_group_manage_toolbot
+```
+
+子模块目录名就是包名，宿主可直接 `nonebot.load_plugin("vrc_group_manage_toolbot")`。
+注意宿主的**工作目录必须在子模块的父级**，否则 NoneBot 推导出的模块名会缺少包前缀，
+导致包内相对导入失败（这是 `path_to_module_name` 基于 cwd 计算导致的）。
+
+### 手动安装依赖（不使用 pip 安装时）
+
+```bash
+pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0" "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3"
+```
+
+---
+
+## 配置与启动
+
+### 配置环境变量
+
+复制 `.env.example` 为 `.env`（放在**宿主的运行根目录**），填写：
+
+```ini
+# VRChat API 凭据
+VRC_USERNAME="你的VRChat邮箱"
+VRC_PASSWORD="你的VRChat密码"
+
+# Bot 管理员 QQ 号
+SUPERUSERS=["你的QQ号"]
+
+# 命令前缀（QQ 内 / 会被转成表情，建议用 #）
+COMMAND_START=["#", "!", ""]
+
+# Bot 昵称（用于 @Bot 触发）
+NICKNAME=["Bot昵称"]
+```
+
+配置官方 LuckPerms 服务及 OBLP 连接，参见 [配置指南](CONFIG_GUIDE.md)。SUPERUSERS 只引导权限管理授权，不自动开放业务节点。
+
+`.env` 与 `data/`、`config/` 的位置由 localstore 决定（默认在运行根的对应子目录；
+`LOCALSTORE_USE_CWD=true` 时跟随当前工作目录）。插件升级不会覆盖用户配置：
+首次运行从包内模板复制到用户配置目录，之后由用户维护。
+
+### 启动
+
+**独立运行**（本仓库自带调试入口）：
+
+```bash
+python bot.py
+```
+
+该入口会先把工作目录上移到父级再初始化，以保证 NoneBot 正确推导插件模块名。
+若你的部署方式是把本仓库直接 clone 成项目目录，从仓库根执行即可。
+
+**作为宿主插件运行**：宿主在 `bot.py` 中加载即可：
+
+```python
+import nonebot
+from nonebot.adapters.onebot.v11 import Adapter
+
+nonebot.init()
+driver = nonebot.get_driver()
+driver.register_adapter(Adapter)
+
+nonebot.load_plugin("vrc_group_manage_toolbot")
+app = nonebot.get_app()
+
+if __name__ == "__main__":
+    nonebot.run()
+```
+
+插件包根 `__init__.py` 已完成：`require` 三个库插件、用 `load_plugins` 加载
+`plugins/` 下的 6 个子插件、注册 VRC WebSocket 启停与资源关闭顺序的钩子。
+宿主不需要再写任何生命周期代码。
+
+ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
+
+调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。
+
+看到 `Uvicorn running on http://127.0.0.1:40796` 表示服务器已启动，监听地址以实际环境配置为准。
+
+### 配置 NapCatQQ
+
+1. 下载 [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
+2. 用 Bot QQ 号扫码登录
+3. 在 WebUI（`http://127.0.0.1:6099/webui`）添加反向 WebSocket：
+   - 地址：`ws://127.0.0.1:40796/onebot/v11/ws`
+   - Token：留空
+4. 将 Bot QQ 拉入目标群聊
+
+---
+
+## 命令参考
+
+### 系统命令（仅私聊保护凭据，需对应业务节点）
+
+| 命令 | 用法 | 说明 |
+|------|------|------|
+| `#vrclLogin` | 直接发 | 优先验证并复用已有 Cookie；确认 401 后才使用配置的用户名和密码 |
+| `#2fa <请求ID> <方式> <代码>` | 使用登录提示中的请求ID，方式为 `totp`、`emailOtp` 或 `otp` | 只接受服务端声明的方法；`otp` 为恢复码 |
+| `#2fa <代码>` | 单一可用方式时可省略ID和方式 | 使用处理器入口取得的当前请求ID，不在提交时改取新请求 |
+| `#2fa cancel <请求ID>` | 或 `#vrclLogin cancel <请求ID>` | 取消本地候选，不调用远端登出 |
+| `#vrclLogin cookie=<auth值>` | 可兼容 `cookie=auth=<值>` | 验证候选 Cookie；不保证跳过 2FA，成功确认并授权后才替换共享会话 |
+| `#vrcCheck` | 直接发 | 先恢复并检查当前用户；不发送 Basic 密码登录 |
+
+2FA 本地交互期限默认30秒，重试不延长；多种方式必须明确选择。`totp`/`emailOtp` 本地要求6位ASCII数字；恢复码保持原字符，非空、无空白且最多128字符。错误码、限速及网络故障有不同安全提示；验证已成功而最终用户查询遇到网络或限速故障时，可在原期限内重试用户查询，不重复提交代码。登录和2FA提交前再次检查 OBLP 授权，撤权或请求/会话换代时拒绝提交。
+
+首次认证访问按需恢复 Cookie，显式 `VRC_AUTH_COOKIE` 优先于私有磁盘存储。存储包含敏感认证材料，旧裸 `auth` 文件在成功验证后迁移为保留域、路径、过期等信息的 JSON；不要分享或提交它。完整接口、资源关闭与离线边界见 [认证会话交付说明](<docs/VRC_AUTH_SESSION_DELIVERY.md>)。本阶段只完成社区契约和离线验证，**未验收真实 VRChat 认证兼容性**。Core队列及OneBot接线已单独完成离线审查，见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)；WS监听已另行完成离线审查，见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)；群目标短码及链接解析也已独立交付，见同一说明；角色/分页仍属后续阶段。
+
+### 查询命令
+
+| 命令 | 用法 | 说明 |
+|------|------|------|
+| `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
+| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset |
+| `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
+
+> `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
+
+### 用户绑定
+
+| 命令 | 用法 | 权限 | 说明 |
+|------|------|------|------|
+| `#bind <VRC用户ID>` | `#bind usr_xxx` | 对应节点授权 | Bio 验证码绑定（3 分钟有效） |
+| `#bind force @QQ <VRCID>` | `#bind force @某人 usr_xxx` | 对应节点授权 | 跳过验证直接绑定 |
+| `#confirm` | 直接发 | 对应节点授权 | 确认 Bio 验证码，完成绑定 |
+| `#unbind` | 直接发 | 绑定存在＋对应节点 | 解绑（需二次确认） |
+| `#bindinfo [@某人]` | `#bindinfo` | 对应节点授权 | 查绑定状态 |
+
+### 默认群目标映射管理（运行时节点授权）
+
+| 命令 | 用法 | 权限 | 说明 |
+|------|------|------|------|
+| `#bindgroup` | 群聊中直接发送 | 对应节点授权 | 查询当前群绑定的 VRChat 群组 |
+| `#bindgroup <群ID>` | `#bindgroup grp_xxx` | 对应节点授权 | 将当前群绑定到指定 VRChat 群组 |
+| `#bindgroup unbind` | 群聊中发送 | 对应节点授权 | 解除当前群的绑定 |
+| `#bindgroup <群ID> <QQ号>` | 私聊中发送 | 对应节点授权 | 为指定 QQ 群绑定 VRChat 群组 |
+
+> 群管理选择器和`#bindgroup <目标> [QQ群]`支持上述目标格式；歧义、未命中或分页预算耗尽不猜第一个群。短码映射缓存默认128条/300秒，每次命中仍fresh lookup授权；canonical业务权限独立检查。群绑定只是默认选择，来源QQ与目标QQ分开，不是隔离边界。
+
+### 群管理（需对应节点授权 + Bot 有远端操作权限）
+
+| 命令 | 用法 | 说明 |
+|------|------|------|
+| `#gmembers [目标] [页] [roleId=...] [sort=joinedAt:asc/desc] [contains=...]` | 默认20条远端当前页 | 排除API调用者；contains仅本页，满页仅可能下一页，不报全群总数 |
+| `#ginvite <用户ID>` | `#ginvite usr_xxx` | 邀请用户加入**选定目标**的群组 |
+| `#gkick <用户ID>` | `#gkick usr_xxx` | 从**选定目标**的群组踢出成员（二次确认） |
+| `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
+| `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
+| `#grole [目标] list/show/add/remove` | `#grole grp_x add usr_x grol_x` | 精确角色ID或名称；add/remove预览后yes，单角色操作，不提供set/CAS |
+| `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
+| `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
+| `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
+| `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 替换选定群的当前公告，不是新增帖子；二次确认 |
+| `#gdelannounce <公告ID>` | 旧格式只提示未执行 | 按ID删除路径未获协议支持，不静默改为删除当前公告 |
+| `#gaudit` | 直接发送 | 查看**选定目标**的群组审核日志（最近50条） |
+
+> **执行一致性**：先解析目标，再交给 OBLP 授权；确认与每次执行检查同一个目标。默认映射变更不会偷偷替换已确认目标。
+
+### 配置管理
+
+`#bot` 要求 `vrc.config.manage`，可由运行时用户或权限组授权。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
+
+详细配置、节点、限时授权和迁移步骤见 [配置指南](CONFIG_GUIDE.md)。
+
+---
+
+## 项目结构
+
+```text
+vrc_group_manage_toolbot/     # 仓库根 = 插件包根（目录名即包名）
+├── __init__.py             # 包入口：require 库插件 + 加载子插件 + 生命周期钩子
+├── bot.py                  # 独立运行入口（仅调试用，宿主不需要它）
+├── pyproject.toml          # 包元数据与依赖声明
+├── .env.example            # 配置模板
+│
+├── plugins/                # 子插件（由包入口用 nonebot.load_plugins 加载）
+│   ├── group_manager.py    # 查询命令 + 登录/2FA
+│   ├── group_admin.py      # 群管理命令（12个）
+│   ├── user_bind.py        # 用户绑定命令（5个）
+│   ├── config_manager.py   # 配置管理
+│   ├── group_bind.py       # 群组绑定命令
+│   └── group_roles.py      # 单角色管理
+│
+├── services/               # 服务层（插件 ↔ 后端）
+│   ├── vrc_core.py         # 有界队列/租约授权/内存回执/WS公开端口
+│   ├── vrc_adapter.py      # 固定OneBot操作与原交互确认
+│   ├── api_guard.py        # 旧签名兼容，缓存及双重重试禁用
+│   ├── authorization.py    # LuckPerms 业务授权与上下文
+│   ├── permission.py       # 已退役接口的迁移提示
+│   ├── message_utils.py    # 消息格式化/分段
+│   ├── user_binding.py     # 绑定数据持久化
+│   ├── group_config.py     # 每群独立配置
+│   ├── global_config.py    # 全局配置
+│   ├── group_target.py     # 群目标解析（ID/短码/链接）
+│   ├── group_roles.py      # 单角色服务
+│   ├── html_render.py      # HTML 渲染服务
+│   └── scheduler_service.py # 定时任务调度器
+│
+├── utils/                  # 后端
+│   └── VRC/
+│       ├── vrc_client.py   # 业务API门面，委托会话租约
+│       ├── auth_session.py # 候选认证、提交、会话及资源所有权
+│       ├── cookie_store.py # 敏感Cookie jar私有原子存储
+│       ├── vrc_config.py   # 配置模型
+│       ├── vrc_models.py   # Pydantic 数据模型
+│       └── vrc_ws.py       # VRChat pipeline WebSocket 监听
+│
+├── assets/                 # 渲染模板（随包分发）
+├── config/                 # 默认配置模板（随包分发，用户配置由 localstore 管理）
+│
+└── tests/                  # 离线测试
+```
+
+运行时数据不在本仓库内：`.env` 与 `data/` 位于**宿主**的运行根，位置由
+nonebot-plugin-localstore 决定（`data/vrc_toolbot/` 下有 `bindings.json`、
+`group_configs.json`）。
+
+---
+
+## 安全须知
+
+- **不要将 `.env` 提交到代码仓库**（已在 `.gitignore` 中排除）
+- **使用专用 VRChat Bot 账号**，不要绑定运营者主账号
+- **遵守 VRChat 使用条款**：频繁批量操作可能导致账号被封
+- **Cookie 是敏感凭据**，不要在群聊中公开分享
+- **BIO 验证码 3 分钟自动过期**，过时需重新绑定
+- **目标一致性**：运行时节点决定跨群范围；实际目标必须与本次授权上下文一致
+- **私聊权限**：群管理及查询可由节点委托；认证仍仅私聊处理，避免群聊暴露凭据
+
+---
+
+## WS监听（离线交付，非真实事件验收）
+
+启动钩子只启动独立WS任务，不等待握手、不发送业务通知。监听通过Core已提交generation取得局部token，固定WSS主机，禁重定向/proxy/transport日志；完整snapshot revision检查旧握手、连接和帧。401/403暂停该generation，同代状态变化不重试；429有效Retry-After不提前截断，预算内完整等待，超预算rate_paused直到换代/停止。事件只进入有界Core邮箱的allowlist标识元数据，不授权写操作、不声称可靠完整投递，也不以101或心跳续期HTTP认证。
+
+停止先WS，再Core及最终发送，最后HTTP；socket关闭失败可本地abort，仍未释放则保留资源并传播安全错误，允许幂等重试。ping/pong仅核对库配置，未真实连接或验收服务事件。详见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
+
+## 速率限制
+
+现有OneBot远端业务调用统一经过有界Core；认证候选流程仍由AuthSession独立管理。Core默认总pending32、同来源4、单worker，在途最多1；满载立即拒绝，不无限排队。业务发送间隔默认1.5秒、单尝试30秒、请求期限最多120秒，均为本地预算，不是VRChat额度保证。
+
+- READ只对登记的GET执行有限重试，最多3次尝试；有效Retry-After数字/日期不提前截断，超过期限则不继续。每次尝试都重新授权并复核同租约generation。
+- WRITE默认一次；发送后的网络、超时、异常响应可能为 `outcome_unknown`，不自动重放，也不声称未执行。确认成功、已拒绝、未发送和未知证据分开。
+- 回执只在内存保存，默认128条/300秒TTL，不是磁盘日志或跨重启恢复。业务数据不进入查询回执或repr；交付撤权保留执行状态但不公开数据。
+- 最终消息及长消息每段再次fresh授权；授权/transport受有限发送生命周期约束，停机拒绝新发送并收齐任务。旧ApiGuard不再任意调用、缓存或双重重试，缺可信上下文拒绝。
+- 认证请求不自动循环重试；429/网络故障需在原本地期限内显式重试。`VRC_REQUEST_DELAY` 不驱动认证请求。
+
+参数、回执字段、WS接口和后续文件隔离见 [Core交付说明](<docs/VRC_CORE_DELIVERY.md>)。此次仅离线测试，未验收真实VRChat/QQ服务或长期负载。
+
+---
+
+## 权限体系
+
+### 节点与上下文授权
+
+每个业务动作检查本次运行时节点结果；身份绑定和 QQ 角色是上下文，不是数字等级。群管理目标可显式选择，默认绑定只作快捷值，确认执行前复核授权和固定目标。查询故障拒绝，不用超级用户 OR 旁路。
+
+详细节点和授权示例见 [配置指南](CONFIG_GUIDE.md)。
+
+### ⏰ 定时任务调度
+
+系统内置定时任务调度器，支持间隔任务、Cron 表达式任务和一次性任务。
+
+详细文档请查看 [SCHEDULER_USAGE.md](./docs/SCHEDULER_USAGE.md)
+
+---
+
+## 参考
+
+- [NoneBot2 官方文档](https://nonebot.dev/)
+- [OneBot V11 标准](https://github.com/botuniverse/onebot-11)
+- [VRChat 社区 API 文档](https://vrchat.community)
+- [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
+- [CHANGELOG](./CHANGELOG.md)
+
+## 多群临时委托
+
+以下均为演示账号和目标：
+
+```text
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_alpha
+/lp user 123456 permission settemp vrc.group.kick true 30m vrc_group_id=grp_beta
+#gkick grp_alpha usr_target
+#gkick grp_beta usr_target
+```
+
+是否限定来源 QQ 群由授权者选择；额外添加 group_id 上下文即可。没有本地临权等级，也不因用户不在 SUPERUSERS 而否决已经获得的业务节点。

@@ -1,0 +1,242 @@
+"""
+VRChat API 客户端
+提供与 VRChat API 交互的核心功能
+这是一个工具类，供插件调用使用
+"""
+
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+from datetime import datetime
+
+import httpx
+from nonebot import logger
+
+from .auth_session import AuthSession, AuthResult, parse_user
+from .cookie_store import CookieStore
+from .vrc_config import VRCConfig
+from .vrc_models import (
+    User, Instance, Group, World,
+    GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry,
+)
+
+
+class VRCClient:
+    """VRChat API 客户端 - 工具类"""
+    
+    def __init__(self, config: Optional[VRCConfig] = None, *, cookie_file=None, client_factory=None):
+        self.config = config or VRCConfig.from_env()
+        self._cookie_file = Path(cookie_file) if cookie_file is not None else Path("data/auth_cookie.txt")
+        self.auth = AuthSession(self.config, CookieStore(self._cookie_file, self.config.base_url),
+                                client_factory=client_factory)
+
+    async def login_with_cookie(self, cookie: str, *, user_id="_default", before_commit=None):
+        return await self.auth.begin_cookie_login(str(user_id), cookie, before_commit)
+
+    async def login(self, username=None, password=None, user_id="_default", *, before_commit=None):
+        return await self.auth.begin_login(str(user_id), before_commit, username, password)
+
+    async def verify_2fa(self, tfa_code, user_id="_default", *, request_id=None, method=None, before_commit=None):
+        view = self.auth.pending(str(user_id))
+        if request_id is None:
+            request_id = view.request_id if view else None
+        return await self.auth.verify(str(user_id), request_id, method, tfa_code, before_commit)
+
+    def pending(self, owner):
+        return self.auth.pending(owner)
+
+    async def cancel(self, owner, request_id):
+        return await self.auth.cancel(owner, request_id)
+
+    async def ensure_restored(self):
+        return await self.auth.ensure_restored()
+
+    def inspect(self):
+        return self.auth.inspect()
+
+    async def _request(self, method: str, path: str, **kwargs):
+        return await self.auth.request(method, path, **kwargs)
+
+    async def send_once(self, lease, method, path, **kwargs):
+        return await self.auth.send_once(lease, method, path, **kwargs)
+
+    async def close(self):
+        await self.auth.close()
+
+    async def get_current_user(self) -> Optional[User]:
+        result = await self.auth.ensure_restored()
+        if result.status != "authenticated":
+            return None
+        try:
+            data = await self._request("GET", "/auth/user")
+            parsed = parse_user(data)
+            return parsed.user if parsed.status == "authenticated" else None
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 401:
+                return None
+            raise
+
+    async def get_instance(self, instance_id: str) -> Optional[Instance]:
+        try:
+            r = await self._request("GET", f"/instances/{instance_id}")
+            return Instance(**r)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+    
+    async def get_group(self, group_id: str) -> Optional[Group]:
+        try:
+            r = await self._request("GET", f"/groups/{group_id}")
+            return Group(**r)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+    
+    async def search_groups_strict(self, query: str, n: int = 100, offset: int = 0) -> List[Group]:
+        """Compatibility facade; OneBot callers use the fixed Core lookup operation."""
+        response = await self._request("GET", "/groups/strictsearch",
+                                       params={"query": query, "n": n, "offset": offset})
+        return [Group(**item) for item in response]
+
+    async def get_group_instances(self, group_id: str) -> List[Instance]:
+        r = await self._request("GET", f"/groups/{group_id}/instances")
+        return [Instance(**data) for data in r]
+    
+    async def get_world(self, world_id: str) -> Optional[World]:
+        try:
+            r = await self._request("GET", f"/worlds/{world_id}")
+            return World(**r)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+    
+    async def get_user(self, user_id: str) -> Optional[User]:
+        try:
+            r = await self._request("GET", f"/users/{user_id}")
+            return User(**r)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+    
+    async def join_instance(self, instance_id: str) -> bool:
+        await self._request("PUT", f"/instances/{instance_id}/join")
+        return True
+    
+    async def leave_instance(self, instance_id: str) -> bool:
+        await self._request("DELETE", f"/instances/{instance_id}/leave")
+        return True
+    
+    async def refresh_auth(self) -> bool:
+        return await self.get_current_user() is not None
+
+    async def get_group_members(self, group_id: str, n: int = 60, offset: int = 0, *, sort=None, roleId=None) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/members",
+            params={"n": n, "offset": offset, **({"sort": sort} if sort else {}), **({"roleId": roleId} if roleId else {})},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:
+        try:
+            response = await self._request(
+                "GET", f"/groups/{group_id}/members/{user_id}",
+            )
+            return GroupMember(**response)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+
+    async def invite_user_to_group(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "POST", f"/groups/{group_id}/invite",
+            json={"userId": user_id},
+        )
+
+    async def kick_user_from_group(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/members/{user_id}",
+        )
+
+    async def ban_user_from_group(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "POST", f"/groups/{group_id}/bans",
+            json={"userId": user_id},
+        )
+
+    async def unban_user_from_group(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/bans/{user_id}",
+        )
+
+    async def get_group_roles(self, group_id: str) -> List[GroupRole]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/roles",
+        )
+        return [GroupRole(**item) for item in response]
+
+    async def update_member_role(self, group_id: str, user_id: str, role_ids: List[str]) -> dict:
+        return await self._request(
+            "PUT", f"/groups/{group_id}/members/{user_id}/roles",
+            json={"roleIds": role_ids},
+        )
+
+    async def get_group_announcements(self, group_id: str) -> List[Announcement]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/announcement",
+        )
+        return [Announcement(**item) for item in response]
+
+    async def create_group_announcement(self, group_id: str, title: str, text: str) -> dict:
+        return await self._request(
+            "POST", f"/groups/{group_id}/announcement",
+            json={"title": title, "text": text},
+        )
+
+    async def delete_group_announcement(self, group_id: str, announcement_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/announcement/{announcement_id}",
+        )
+
+    async def get_group_join_requests(self, group_id: str, n: int = 60, offset: int = 0, *, blocked=None) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/requests", params={"n": n, "offset": offset, **({"blocked": blocked} if blocked is not None else {})},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def respond_join_request(self, group_id: str, user_id: str, action: str) -> dict:
+        return await self._request(
+            "PUT", f"/groups/{group_id}/requests/{user_id}",
+            json={"action": action},
+        )
+
+    async def get_group_audit_logs(self, group_id: str, n: int = 50) -> List[AuditLogEntry]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/auditLogs",
+            params={"n": n},
+        )
+        return [AuditLogEntry(**item) for item in response["results"]]
+
+    async def get_friends(self) -> list:
+        response = await self._request(
+            "GET", "/auth/user/friends",
+        )
+        return response if isinstance(response, list) else []
+
+    async def send_friend_request(self, user_id: str) -> dict:
+        return await self._request(
+            "POST", f"/user/{user_id}/friendRequest",
+        )
+
+    async def check_friend_status(self, user_id: str) -> dict:
+        return await self._request(
+            "GET", f"/user/{user_id}/friendStatus",
+        )
+
+    @property
+    def is_authenticated(self) -> bool:
+        """检查是否已认证"""
+        return self.auth.inspect() == "authenticated"

@@ -9,3 +9,22 @@ __pycache__/
 *.log
 .venv/
 .kilo/
+
+# 本地文档
+/utils/README.md
+
+# 测试与渲染缓存
+.pytest_cache/
+test_output_*.png
+cache/
+
+# 运行时配置副本（LOCALSTORE_USE_CWD=true 时生成，属本地状态）
+/config/vrc_toolbot/
+
+# AgentTeams 工具运行时目录
+.agent-teams/
+
+# Python 构建产物
+build/
+dist/
+*.egg-info/

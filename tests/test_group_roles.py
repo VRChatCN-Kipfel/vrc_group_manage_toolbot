@@ -1,0 +1,317 @@
+"""Single-role protocol and execution tests, only synthetic Core/session/HTTP."""
+import asyncio
+from dataclasses import replace
+import importlib.util
+from pathlib import Path
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+import pkg_ctx as _pkg_ctx
+from unittest.mock import patch
+import httpx
+
+ROOT = Path(__file__).resolve().parents[1]
+package = ModuleType("offline_roles"); package.__path__ = [str(ROOT / "services")]
+sys.modules[package.__name__] = package
+spec = importlib.util.spec_from_file_location("offline_roles.group_roles", ROOT / "services/group_roles.py")
+roles = importlib.util.module_from_spec(spec); sys.modules[spec.name] = roles; spec.loader.exec_module(roles)
+from offline_roles.vrc_core import VRCCore, Limits
+
+
+class Lease:
+    generation = 1
+    async def __aenter__(self): return self
+    async def __aexit__(self, *args): pass
+
+
+class Session:
+    def __init__(self): self.generation = 1
+    async def ensure_restored(self): return SimpleNamespace(status="authenticated")
+    def lease(self):
+        lease = Lease(); lease.generation = self.generation
+        return lease
+    def inspect_session(self): return SimpleNamespace(state="authenticated", generation=self.generation)
+
+
+class RolesTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.members = ["grol_other"]
+        self.sends, self.checks = [], []
+        self.denied = False
+        self.write_fault = False
+        self.drift = False
+        async def authorize(bot, event, action, **context):
+            self.checks.append((event.group_id, action, context))
+            return not self.denied, ""
+        async def send(lease, spec, params):
+            path, kwargs = roles.role_transport(spec.key, params)
+            self.sends.append((spec.method, path, kwargs))
+            if path.endswith("/roles"):
+                data = [{"id": "grol_target", "name": "Target"}, {"id": "grol_a", "name": "Duplicate"}, {"id": "grol_b", "name": "Duplicate"}]
+            elif spec.kind == "WRITE":
+                if self.write_fault:
+                    raise httpx.ReadTimeout("synthetic", request=httpx.Request(spec.method, "https://example.invalid"))
+                if spec.method == "PUT": self.members.append("grol_target")
+                else: self.members.remove("grol_target")
+                data = list(self.members)
+                if self.drift: self.members.append("grol_external")
+            else:
+                data = {"groupId": "grp_test", "userId": "usr_test", "roleIds": list(self.members)}
+            return httpx.Response(200, json=data)
+        self.core = VRCCore(Session(), send, authorize, limits=Limits(min_interval=.001))
+        for spec in roles.role_operations(): self.core.register_operation(spec)
+        self.core.freeze_registry()
+        self.addAsyncCleanup(self.core.close)
+        self.service = roles.RoleService(self.core)
+        self.bot, self.event = SimpleNamespace(self_id=1), SimpleNamespace(user_id=42, group_id=7)
+        self.source = self.core.source(self.bot, self.event)
+
+    async def test_list_show_exact_and_ambiguous(self):
+        self.assertEqual((await self.service.show(self.source, "grp_test", "Target"))["id"], "grol_target")
+        self.assertEqual((await self.service.show(self.source, "grp_test", "grol_a"))["name"], "Duplicate")
+        for name in ("Duplicate", "Tar"):
+            with self.assertRaises(roles.RoleError): await self.service.show(self.source, "grp_test", name)
+        self.assertTrue(all(method == "GET" and path == "/groups/grp_test/roles" for method, path, _ in self.sends))
+
+    async def test_single_role_add_remove_preserves_others(self):
+        for kind in ("add", "remove"):
+            plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", kind)
+            self.assertIn("grp_test", plan.preview()); self.assertIn("非原子", plan.preview())
+            result, message = await self.service.apply(self.source, plan)
+            self.assertEqual(result.status, "succeeded")
+            self.assertIn("读回", message)
+            self.assertIn("grol_other", self.members)
+        writes = [x for x in self.sends if x[0] != "GET"]
+        self.assertEqual(writes, [("PUT", "/groups/grp_test/members/usr_test/roles/grol_target", {}), ("DELETE", "/groups/grp_test/members/usr_test/roles/grol_target", {})])
+        self.assertTrue(all(group == 7 and action == "grole" and context == {"target_group_id": "grp_test", "expected_group_id": "grp_test"} for group, action, context in self.checks))
+
+    async def test_confirmation_drift_revocation_expiry_and_replay(self):
+        plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
+        other = self.core.source(self.bot, SimpleNamespace(user_id=43, group_id=7))
+        with self.assertRaises(roles.RoleError): await self.service.apply(other, plan)
+        self.members.append("grol_external")
+        with self.assertRaises(roles.RoleError): await self.service.apply(self.source, plan)
+        self.members.remove("grol_external")
+        self.denied = True
+        with self.assertRaises(roles.RoleError): await self.service.apply(self.source, plan)
+        self.denied = False
+        expired = replace(plan, request=replace(plan.request, deadline=self.core.clock() - 1))
+        with self.assertRaises(roles.RoleError): await self.service.apply(self.source, expired)
+        for key, value in (("user_id", "usr_other"), ("role_id", "grol_other"), ("extra", "changed")):
+            altered = replace(plan, request=replace(plan.request, params={**plan.request.params, key: value}))
+            try:
+                result, _ = await self.service.apply(self.source, altered)
+                self.assertNotEqual(result.status, "succeeded")
+            except roles.RoleError:
+                pass
+        self.assertFalse(any(method != "GET" for method, _, _ in self.sends))
+        result, _ = await self.service.apply(self.source, plan)
+        self.assertEqual(result.status, "succeeded")
+        with self.assertRaises(roles.RoleError): await self.service.apply(self.source, plan)
+        self.assertEqual(sum(method != "GET" for method, _, _ in self.sends), 1)
+
+    async def test_unknown_write_no_replay_or_rollback_and_external_drift(self):
+        plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
+        self.write_fault = True
+        result, message = await self.service.apply(self.source, plan)
+        self.assertEqual(result.status, "outcome_unknown"); self.assertIn("未知", message)
+        self.assertEqual(sum(method != "GET" for method, _, _ in self.sends), 1)
+        self.write_fault = False; self.drift = True
+        plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
+        result, message = await self.service.apply(self.source, plan)
+        self.assertEqual(result.status, "succeeded"); self.assertIn("未回滚", message)
+        self.assertIn("grol_other", self.members)
+        self.assertEqual(sum(method != "GET" for method, _, _ in self.sends), 2)
+
+    async def test_generation_provenance_read_and_queue_boundaries(self):
+        original_execute = self.core.execute
+        for boundary in ("list_return", "member_return", "member_queue", "apply_read", "write_queue", "write_authorize"):
+            with self.subTest(boundary=boundary):
+                self.core.session.generation = 1
+                self.members = ["grol_other"]; self.sends.clear()
+                phase = ["prepare"]
+                changed = [False]
+                async def execute(request):
+                    if ((boundary == "write_queue" and request.operation_key == roles._KEYS["add"])
+                            or (boundary == "member_queue" and request.operation_key == roles._KEYS["member"])):
+                        submitted = self.core.submit(request)
+                        self.assertTrue(submitted.accepted)
+                        self.core.session.generation = 2
+                        return await submitted.handle.wait()
+                    result = await original_execute(request)
+                    if not changed[0] and ((boundary == "list_return" and request.operation_key == roles._KEYS["list"])
+                            or (boundary == "member_return" and request.operation_key == roles._KEYS["member"])
+                            or (boundary == "apply_read" and phase[0] == "apply")):
+                        changed[0] = True
+                        self.core.session.generation = 2
+                    return result
+                self.core.execute = execute
+                original_auth = self.core.authorize
+                async def authorizing(*args, **kwargs):
+                    if boundary == "write_authorize" and phase[0] == "write" and not changed[0]:
+                        changed[0] = True; self.core.session.generation = 2
+                    return True, ""
+                if boundary == "write_authorize":
+                    async def execute_auth(request):
+                        phase[0] = "write" if request.operation_key == roles._KEYS["add"] else phase[0]
+                        return await execute(request)
+                    self.core.execute = execute_auth
+                    self.core.authorize = authorizing
+                try:
+                    try:
+                        plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
+                        self.assertEqual(plan.request.expected_generation, 1)
+                        phase[0] = "apply"
+                        result, _ = await self.service.apply(self.source, plan)
+                        self.assertEqual(result.status, "session_changed")
+                    except roles.RoleError as error:
+                        self.assertIn("重新预览", str(error))
+                    self.assertFalse(any(method != "GET" for method, _, _ in self.sends))
+                finally:
+                    self.core.execute = original_execute
+                    self.core.authorize = original_auth
+        # A correctly-shaped member object carrying another target is rejected.
+        original_sender = self.core.send_once
+        async def wrong_target(lease, spec, params):
+            if spec.key == roles._KEYS["member"]:
+                return httpx.Response(200, json={"groupId": "grp_other", "userId": "usr_test", "roleIds": []})
+            return await original_sender(lease, spec, params)
+        self.core.session.generation = 1
+        self.core.send_once = wrong_target
+        with self.assertRaisesRegex(roles.RoleError, "目标不一致"):
+            await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
+        self.core.send_once = original_sender
+
+    async def test_actual_plugin_confirmation_and_set_unsupported(self):
+        import ast
+        from unittest.mock import AsyncMock
+        tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
+        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        for function in functions:
+            function.decorator_list = []
+            function.args.defaults = []
+            for arg in function.args.args: arg.annotation = None
+        class Stop(Exception): pass
+        matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock(side_effect=Stop), target=None)
+        async def resolver(bot, event, explicit):
+            return "grp_test"
+        async def long_message(matcher, text):
+            await matcher.finish(text)
+        ns = {"ProtectedMatcher": lambda *a: matcher, "grole_cmd": matcher,
+              "split_target": lambda text: (text.split(maxsplit=1)[0], text.split(maxsplit=1)[1]),
+              "resolve_group_target": resolver, "authorize_bounded": AsyncMock(return_value=(True, "")),
+              "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService, "RoleError": roles.RoleError,
+              "send_long_message": long_message}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), "actual-role-plugin", "exec"), ns)
+        for command in ("list", "show Target", "set usr_test Target"):
+            with self.assertRaises(Stop):
+                await ns["handle_grole"](self.bot, self.event, {}, SimpleNamespace(extract_plain_text=lambda: command))
+        self.assertIn("set 未提供", matcher.finish.call_args.args[0])
+        self.assertFalse(any(method != "GET" for method, _, _ in self.sends))
+        state = {}
+        await ns["handle_grole"](self.bot, self.event, state, SimpleNamespace(extract_plain_text=lambda: "grp_test add usr_test Target"))
+        self.assertIn("role_plan", state); self.assertIn("预计角色", matcher.send.call_args.args[0])
+        self.denied = True
+        with self.assertRaises(Stop):
+            await ns["handle_grole_confirm"](self.bot, self.event, state, "yes")
+        self.assertFalse(any(method != "GET" for method, _, _ in self.sends))
+        self.denied = False
+        with self.assertRaises(Stop):
+            await ns["handle_grole_confirm"](self.bot, self.event, state, "yes")
+        self.assertEqual(sum(method != "GET" for method, _, _ in self.sends), 1)
+        self.assertIn("succeeded", matcher.finish.call_args.args[0])
+
+    async def test_actual_handler_real_final_delivery_failure_matrix(self):
+        import ast
+        from unittest.mock import AsyncMock
+        tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
+        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        for function in functions:
+            function.decorator_list = []; function.args.defaults = []
+            for arg in function.args.args: arg.annotation = None
+        package = ModuleType("services"); package.__path__ = []
+        auth = ModuleType("services.authorization")
+        spec = importlib.util.spec_from_file_location("services.message_utils", ROOT / "services/message_utils.py")
+        messages = importlib.util.module_from_spec(spec); spec.loader.exec_module(messages)
+        with patch.dict(sys.modules, {"services": package, "services.authorization": auth}):
+            for failure in ("revoked", "timeout", "closed"):
+                with self.subTest(failure=failure):
+                    lifecycle = messages.DeliveryLifecycle(timeout=.01)
+                    matcher = SimpleNamespace(send=AsyncMock(), finish=AsyncMock())
+                    async def final_auth(*args, **kwargs):
+                        if failure == "timeout": await asyncio.Event().wait()
+                        return False, "revoked"
+                    auth.authorize = final_auth
+                    async def resolve(*args): return "grp_test"
+                    ns = {"ProtectedMatcher": lambda *a: messages.ProtectedMatcher(*a, lifecycle=lifecycle),
+                          "grole_cmd": matcher, "resolve_group_target": resolve,
+                          "authorize_bounded": AsyncMock(return_value=(True, "")),
+                          "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService,
+                          "RoleError": roles.RoleError, "send_long_message": messages.send_long_message}
+                    exec(compile(ast.Module(body=functions, type_ignores=[]), "real-final-role-handler", "exec"), ns)
+                    if failure == "closed": await lifecycle.close()
+                    # Read is authorized by Core; actual final send independently fails.
+                    await ns["handle_grole"](self.bot, self.event, {}, SimpleNamespace(extract_plain_text=lambda: "show Target"))
+                    self.assertNotIn("grol_target", str(matcher.finish.call_args_list))
+                    self.assertNotIn("角色：Target", str(matcher.finish.call_args_list))
+                    self.assertFalse(lifecycle.tasks)
+                    if failure == "closed": matcher.finish.assert_not_called()
+                    else: self.assertEqual(matcher.finish.call_args.args[0], messages.WITHHELD_TEXT)
+                    await lifecycle.close()
+
+    async def test_production_adapter_fixed_spec_registration(self):
+        from unittest.mock import AsyncMock
+        package = ModuleType("services"); package.__path__ = [str(ROOT / "services")]
+        auth = ModuleType("services.authorization"); auth.authorize = AsyncMock(return_value=(True, ""))
+        utils = ModuleType("utils"); utils.get_vrc_client = lambda: None
+        models = ModuleType("utils.VRC.vrc_models")
+        for name in ("User", "Group", "Instance", "GroupMember", "GroupRole", "Announcement", "AuditLogEntry"):
+            setattr(models, name, object)
+        # vrc_adapter 用 `from ..utils`，需要包上下文；用真实点分名加载。
+        _pkg = "vrc_group_manage_toolbot"
+        for _name, _sub in ((_pkg, ""), (f"{_pkg}.services", "services"),
+                            (f"{_pkg}.utils", "utils"), (f"{_pkg}.utils.VRC", "utils/VRC")):
+            if _name not in sys.modules:
+                _m = ModuleType(_name)
+                _m.__path__ = [str(ROOT / _sub) if _sub else str(ROOT)]
+                _m.__package__ = _name
+                sys.modules[_name] = _m
+        spec = importlib.util.spec_from_file_location(
+            f"{_pkg}.services.vrc_adapter", ROOT / "services/vrc_adapter.py")
+        adapter = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {
+                f"{_pkg}.services": package, f"{_pkg}.services.authorization": auth,
+                f"{_pkg}.utils": utils, f"{_pkg}.utils.VRC.vrc_models": models}):
+            spec.loader.exec_module(adapter)
+            seen = []
+            members = ["grol_other"]
+            async def send(lease, method, path, **kwargs):
+                seen.append((method, path, kwargs))
+                if path.endswith("/roles"):
+                    data = [{"id": "grol_target", "name": "Target"}]
+                elif method == "PUT":
+                    members.append("grol_target"); data = list(members)
+                else:
+                    data = {"groupId": "grp_test", "userId": "usr_test", "roleIds": list(members)}
+                return httpx.Response(200, json=data)
+            facade = SimpleNamespace(auth=Session(), send_once=send)
+            core = adapter.build_core(facade, auth.authorize)
+            core.limits = replace(core.limits, min_interval=.001)
+            try:
+                module = _pkg_ctx.load("services/group_roles.py")
+                service = module.RoleService(core)
+                source = core.source(self.bot, self.event)
+                plan = await service.prepare(source, "grp_test", "usr_test", "Target", "add")
+                result, _ = await service.apply(source, plan)
+                self.assertEqual(result.status, "succeeded")
+                self.assertIn(("PUT", "/groups/grp_test/members/usr_test/roles/grol_target", {}), seen)
+                self.assertTrue(core.frozen)
+                with self.assertRaises(ValueError): core.register_operation(module.role_operations()[0])
+            finally:
+                await core.close()
+
+    def test_protocol_validation_no_whole_list(self):
+        for kind, data in (("add", {"roleIds": ["grol_x"]}), ("remove", ["bad"]), ("add", ["grol_x", "grol_x"]), ("add", [True]), ("member", None), ("member", {"groupId": "grp_x", "userId": "usr_x"}), ("member", {"groupId": "grp_x", "userId": "usr_x", "roleIds": "grol_x"}), ("list", [{"id": "grol_x", "name": 1}]), ("list", [{"id": "grol_x", "name": "x"}, {"id": "grol_x", "name": "x"}])):
+            with self.assertRaises(roles.ProtocolError): roles._parse(kind, httpx.Response(200, json=data))
+        self.assertFalse(roles._validate("add", {"group_id": "grp_x", "user_id": "usr_x", "roleIds": []}))
+        self.assertFalse(roles._validate("remove", {"group_id": "grp_x", "user_id": "usr_x", "role_id": "grol_x/path"}))

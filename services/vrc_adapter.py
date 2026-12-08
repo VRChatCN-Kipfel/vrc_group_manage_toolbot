@@ -1,0 +1,229 @@
+"""Production OneBot adapter: fixed operation/action pairs, never arbitrary callables."""
+from dataclasses import dataclass, replace
+import time
+import re
+from urllib.parse import quote
+
+from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
+from .authorization import authorize
+from .message_utils import core_error
+from ..utils import get_vrc_client
+from ..utils.VRC.vrc_models import User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry
+
+# No unsupported whole-role-list PUT and no inferred system identity.
+READS = {
+    "get_user": ({"whereis", "whois", "bind", "bind_force", "confirm"}, User, False),
+    "get_instance": ({"instances", "whereis", "whois"}, Instance, False),
+    "get_group": ({"instances", "bindgroup_manage"}, Group, True),
+    "get_group_instances": ({"instances"}, [Instance], True),
+    "get_group_members": ({"gmembers"}, [GroupMember], True),
+    "get_group_roles": ({"grole"}, [GroupRole], True),
+    "get_group_join_requests": ({"grequests"}, [GroupMember], True),
+    "get_group_audit_logs": ({"gaudit"}, [AuditLogEntry], True),
+    "get_current_user": ({"vrcCheck"}, User, False),
+    "search_groups_strict": ({"group_lookup"}, [Group], False),
+}
+WRITES = {
+    "invite_user_to_group": ("ginvite", "success"),
+    "kick_user_from_group": ("gkick", "success"),
+    "ban_user_from_group": ("gban", GroupMember),
+    "unban_user_from_group": ("gunban", GroupMember),
+    "respond_join_request": ("gaccept", "empty"),
+    "reject_join_request": ("greject", "empty"),
+    "create_group_announcement": ("gannounce", Announcement),
+    "delete_group_announcement": ("gdelannounce", "success"),
+}
+_core = None
+
+
+def _id(value, prefix):
+    return isinstance(value, str) and bool(re.fullmatch(prefix + r"[A-Za-z0-9-]+", value))
+
+
+def _transport(name, p):
+    group = "/groups/" + quote(p["group_id"], safe="") if "group_id" in p else ""
+    if name == "search_groups_strict": return "/groups/strictsearch", {"params": {"query": p["query"], "n": p.get("n", 100), "offset": p.get("offset", 0)}}
+    if name == "get_current_user": return "/auth/user", {}
+    if name == "get_user": return "/users/" + quote(p["user_id"], safe=""), {}
+    if name == "get_instance": return "/instances/" + quote(p["instance_id"], safe=":~()"), {}
+    if name == "get_group": return group, {}
+    if name == "get_group_instances": return group + "/instances", {}
+    if name == "get_group_roles": return group + "/roles", {}
+    if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
+    if name == "get_group_join_requests": return group + "/requests", {"params": {"n": p.get("n", 60), "offset": p.get("offset", 0), **({"blocked": p["blocked"]} if "blocked" in p else {})}}
+    if name == "get_group_audit_logs": return group + "/auditLogs", {"params": {"n": p.get("n", 50), "offset": 0}}
+    if name == "invite_user_to_group": return group + "/invites", {"json": {"userId": p["user_id"]}}
+    if name in {"kick_user_from_group", "unban_user_from_group"}:
+        return group + ("/members/" if name == "kick_user_from_group" else "/bans/") + quote(p["user_id"], safe=""), {}
+    if name == "ban_user_from_group": return group + "/bans", {"json": {"userId": p["user_id"]}}
+    if name in {"respond_join_request", "reject_join_request"}:
+        return group + "/requests/" + quote(p["user_id"], safe=""), {"json": {"action": "accept" if name == "respond_join_request" else "reject"}}
+    if name == "create_group_announcement": return group + "/announcement", {"json": {"title": p["title"], "text": p["text"]}}
+    if name == "delete_group_announcement": return group + "/announcement", {}
+    raise ValueError("unsupported operation")
+
+
+PARAMS = {
+    "search_groups_strict": ("query", "n", "offset", "target_qq_group_id"),
+    "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
+    "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
+    "get_group_members": ("group_id", "n", "offset", "sort", "roleId"), "get_group_roles": ("group_id",),
+    "get_group_join_requests": ("group_id", "n", "offset", "blocked"), "get_group_audit_logs": ("group_id", "n"),
+    "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
+    "ban_user_from_group": ("group_id", "user_id"), "unban_user_from_group": ("group_id", "user_id"),
+    "respond_join_request": ("group_id", "user_id", "decision"),
+    "reject_join_request": ("group_id", "user_id", "decision"),
+    "create_group_announcement": ("group_id", "title", "text"),
+    "delete_group_announcement": ("group_id", "announcement_id"),
+}
+
+
+def _validate(name, p):
+    if set(p) - set(PARAMS[name]): return False
+    required = set(PARAMS[name]) - {"n", "offset", "target_qq_group_id", "sort", "roleId", "blocked"}
+    if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
+    if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
+    if not required <= set(p): return False
+    for key in ("group_id", "user_id"):
+        if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
+    if "instance_id" in p and (not isinstance(p["instance_id"], str) or not re.fullmatch(r"wrld_[A-Za-z0-9-]+:[A-Za-z0-9~_()=-]{1,512}", p["instance_id"])): return False
+    if "n" in p and (type(p["n"]) is not int or not 1 <= p["n"] <= 100): return False
+    if "offset" in p and (type(p["offset"]) is not int or p["offset"] < 0 or p["offset"] > 999900): return False
+    if "sort" in p and p["sort"] not in {"joinedAt:asc", "joinedAt:desc"}: return False
+    if "roleId" in p and not _id(p["roleId"], "grol_"): return False
+    if "blocked" in p and type(p["blocked"]) is not bool: return False
+    for key in ("title", "text", "announcement_id"):
+        if key in p and (not isinstance(p[key], str) or not p[key] or len(p[key]) > 8000): return False
+    if name in {"respond_join_request", "reject_join_request"}:
+        return p["decision"] == ("accept" if name == "respond_join_request" else "reject")
+    return True
+
+
+def _parse(name, model, response):
+    if response.status_code != 200: raise ProtocolError()
+    if model == "empty":
+        return {}  # community endpoint explicitly specifies HTTP200 with no schema
+    data = response.json()
+    if name == "search_groups_strict":
+        if not isinstance(data, list) or any(not isinstance(item, dict) or
+            not isinstance(item.get("shortCode"), str) or not isinstance(item.get("discriminator"), str)
+            or not _id(item.get("id"), "grp_") for item in data): raise ProtocolError()
+    if model == "success":
+        if not isinstance(data, dict) or not isinstance(data.get("success"), dict) or not isinstance(data["success"].get("message"), str): raise ProtocolError()
+        return {"confirmed": True}
+    if name == "get_group_audit_logs":
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list) or type(data.get("hasNext")) is not bool: raise ProtocolError()
+        data = data["results"]  # legacy facade list; full completeness belongs to later phase
+    if isinstance(model, list):
+        if not isinstance(data, list): raise ProtocolError()
+        return [model[0](**item) for item in data]
+    if not isinstance(data, dict): raise ProtocolError()
+    return model(**data)
+
+
+def build_core(client, authorization=authorize):
+    from .group_roles import role_operations, role_transport
+    role_specs = {spec.key: spec for spec in role_operations()}
+    async def send_once(lease, spec, params):
+        if spec.key in role_specs:
+            if spec is not role_specs[spec.key]:
+                raise ProtocolError()
+            path, kwargs = role_transport(spec.key, params)
+        else:
+            name = spec.key.split("__", 1)[1]
+            path, kwargs = _transport(name, params)
+        response = await client.send_once(lease, spec.method, path, **kwargs)
+        if spec.key not in role_specs and name in {"get_group_members", "get_group_join_requests"} and response.status_code == 200:
+            # Use the trusted submitted parameters, not response.request headers/query.
+            data = response.json()
+            if not isinstance(data, list) or len(data) > kwargs["params"]["n"]:
+                raise ProtocolError("page_response_exceeds_requested_limit")
+        return response
+    core = VRCCore(client.auth, send_once, authorization)
+    for name, (actions, model, target) in READS.items():
+        for action in actions:
+            core.register_operation(OperationSpec(action.lower() + "__" + name, action, "GET",
+                lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
+                lambda r, n=name, m=model: _parse(n, m, r), target_required=target,
+                qq_target_param="target_qq_group_id" if action in {"group_lookup", "bindgroup_manage"} else None))
+    methods = {"invite_user_to_group": "POST", "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
+               "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
+               "create_group_announcement": "POST", "delete_group_announcement": "DELETE"}
+    for name, (action, model) in WRITES.items():
+        core.register_operation(OperationSpec(action.lower() + "__" + name, action, methods[name],
+            lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
+            lambda r, n=name, m=model: _parse(n, m, r), kind="WRITE",
+            confirmation_required=action in {"gkick", "gban"}))
+    for spec in role_specs.values():
+        core.register_operation(spec)
+    core.freeze_registry()
+    return core
+
+
+def get_vrc_core():
+    global _core
+    if _core is None:
+        _core = build_core(get_vrc_client())
+    return _core
+
+
+@dataclass(frozen=True, repr=False)
+class InteractionProof:
+    source: object
+    request: object
+    token: str
+
+
+def prepare_confirmation(bot, event, action, target, operation, *args):
+    core = get_vrc_core()
+    from types import MappingProxyType
+    params = MappingProxyType(dict(zip(PARAMS[operation], args)))
+    request = CoreRequest(core.source(bot, event), action.lower() + "__" + operation,
+                          target, params, deadline=core.clock() + core.limits.max_deadline)
+    return InteractionProof(request.source, request, core.confirm(request))
+
+
+async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
+    """Bound facade method is a compatibility label only; it is never invoked."""
+    core = get_vrc_core()
+    client = get_vrc_client()
+    if callable(operation):
+        if getattr(operation, "__self__", None) is not client:
+            return False, None, "invalid_input"
+        name = operation.__name__
+    else:
+        name = operation
+    if name == "respond_join_request" and action == "greject": name = "reject_join_request"
+    if name == "delete_group_announcement":
+        # Legacy ID-specific DELETE route is not in community specification;
+        # never silently turn it into deletion of a different current announcement.
+        return False, None, "旧按ID删除公告接口未获协议支持，未执行删除"
+    if name not in PARAMS or len(args) > len(PARAMS[name]): return False, None, "invalid_input"
+    params = dict(zip(PARAMS[name], args))
+    params.update({k: v for k, v in kwargs.items() if not k.startswith("_")})
+    request = CoreRequest(core.source(bot, event), action.lower() + "__" + name, target, params)
+    if action in {"gkick", "gban"}:
+        proof = kwargs.get("_confirmation")
+        if (not isinstance(proof, InteractionProof) or not core._trusted(proof.source) or
+                proof.source.identity != request.source.identity or
+                proof.request.operation_key != request.operation_key or
+                proof.request.canonical_target != target or
+                core._digest(proof.request) != core._digest(request) or
+                proof.request.deadline <= core.clock()):
+            return False, None, "交互确认缺失、变化或过期，操作未执行"
+        request = replace(request, deadline=proof.request.deadline, confirmation=proof.token)
+    result = await core.execute(request)
+    if result.status == "succeeded" and result.delivery_status == "allowed":
+        return True, result.data, None
+    return False, None, core_error(result)
+
+
+async def close_vrc_core():
+    from .message_utils import close_deliveries
+    await close_deliveries()
+    # Never instantiate the Core or credentials just to shut it down.
+    if _core is None: return None
+    report = await _core.close()
+    if report.safe_close_error:
+        raise RuntimeError(report.safe_close_error)
+    return report
