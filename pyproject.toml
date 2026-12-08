@@ -1,7 +1,7 @@
 [project]
-name = "vrc-group-manage-toolbot"
+name = "nonebot-plugin-vrc-group-manage-toolbot"
 version = "0.3.2"
-description = "vrc-group-manage-toolbot"
+description = "VRChat 群组管理 NoneBot 插件"
 readme = "README.md"
 requires-python = ">=3.10, <4.0"
 dependencies = [
@@ -13,24 +13,45 @@ dependencies = [
     "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3",
 ]
 
+[project.urls]
+Repository = "https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [tool.setuptools]
-# 仓库根即包根；扁平目录里的 data/ config/ tests/ 不参与打包。
-packages = ["plugins", "services", "utils", "utils.VRC"]
-
-[tool.nonebot]
-# 包化后 plugins/ 是包内子包，不再是独立插件的扫描目录；
-# 业务包由 bot.py 用 load_toolbot_package 显式加载。
-plugin_dirs = []
-
-[tool.nonebot.adapters]
-nonebot-adapter-onebot = [
-    { name = "OneBot V11", module_name = "nonebot.adapters.onebot.v11" }
+# 仓库根即包本体。仓库目录名与包名一致，因此无需 package-dir 改名映射；
+# 这里显式列举包，避免 setuptools 自动发现时把 tests/ 等目录误当包。
+packages = [
+    "vrc_group_manage_toolbot",
+    "vrc_group_manage_toolbot.plugins",
+    "vrc_group_manage_toolbot.services",
+    "vrc_group_manage_toolbot.utils",
+    "vrc_group_manage_toolbot.utils.VRC",
 ]
-"@local" = []
 
-[tool.nonebot.plugins]
-"@local" = ["nonebot.plugins.echo", "nonebot.plugins.single_session"]
-nonebot-plugin-localstore = ["nonebot_plugin_localstore"]
-nonebot-plugin-htmlkit = ["nonebot_plugin_htmlkit"]
-nonebot_plugin_apscheduler = ["nonebot_plugin_apscheduler"]
-nonebot-plugin-onebot-luckperms = ["nonebot_plugin_onebot_luckperms"]
+[tool.setuptools.package-dir]
+vrc_group_manage_toolbot = "."
+"vrc_group_manage_toolbot.plugins" = "plugins"
+"vrc_group_manage_toolbot.services" = "services"
+"vrc_group_manage_toolbot.utils" = "utils"
+"vrc_group_manage_toolbot.utils.VRC" = "utils/VRC"
+
+[tool.setuptools.exclude-package-data]
+# config/vrc_toolbot 是 localstore 生成的运行时副本，不随包分发。
+vrc_group_manage_toolbot = ["config/vrc_toolbot/*"]
+
+[tool.setuptools.package-data]
+# 只打包随包分发的只读模板；config/vrc_toolbot 是运行时副本，不打包。
+vrc_group_manage_toolbot = [
+    "assets/css/*.j2",
+    "assets/templates/*.j2",
+    "config/*.yml",
+    "config/pic/*.json",
+]
+
+# 说明：本仓库是插件包，不含 [tool.nonebot] 段。
+# plugin_dirs / adapters / plugins 均为宿主项目配置项，由运行本插件的
+# 宿主在自己的 pyproject.toml（或 bot.py）中声明，插件的 pyproject
+# 在运行时不会被 NoneBot 读取。

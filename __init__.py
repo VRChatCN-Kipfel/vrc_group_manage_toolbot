@@ -1,37 +1,34 @@
 """VRChat 群组管理插件。
 
-包根即插件本体：命令注册与生命周期都在这里定义，宿主只需加载本包。
-
-宿主用法（本仓库 bot.py 与外部运行时一致）：
-
-    plugin = load_package(path)     # 或 nonebot.load_plugin("包名")
-    plugin.install_lifecycle(driver)
-
-`install_lifecycle` 幂等，重复调用不会重复登记钩子。
+包根即插件本体：命令注册、子插件加载与生命周期都在这里完成。
+宿主只需 ``nonebot.load_plugin("vrc_group_manage_toolbot")``，
+NoneBot 会处理重复加载保护、父子插件关系与数据目录推导。
 """
 
-from nonebot import require
+from pathlib import Path
 
-# 服务层在导入期即 require 这些插件，必须先声明，避免加载顺序问题。
+import nonebot
+from nonebot import get_driver, require
+
+# 服务层在导入期即用这些插件，必须先声明依赖。
 require("nonebot_plugin_localstore")
 require("nonebot_plugin_apscheduler")
 require("nonebot_plugin_onebot_luckperms")
 
-# ── 命令注册 ────────────────────────────────────────────────────────────
-# 各命令模块在顶层调用 on_command，导入即完成注册（NoneBot 惯例）。
-from .plugins import (  # noqa: E402,F401
-    config_manager,
-    group_admin,
-    group_bind,
-    group_manager,
-    group_roles,
-    user_bind,
+# ── 子插件 ──────────────────────────────────────────────────────────────
+# 按官方嵌套插件写法加载，NoneBot 会记录父子关系；
+# 子插件的数据目录也会落在本插件目录下。
+sub_plugins = nonebot.load_plugins(
+    str(Path(__file__).parent.joinpath("plugins").resolve())
 )
 
 # ── 生命周期 ────────────────────────────────────────────────────────────
+driver = get_driver()
+
 _vrc_ws = None
 
 
+@driver.on_startup
 async def start_vrc_ws():
     """启动 VRChat WebSocket 监听。
 
@@ -46,6 +43,7 @@ async def start_vrc_ws():
     _vrc_ws.start()
 
 
+@driver.on_shutdown
 async def shutdown_all():
     """按依赖顺序释放本插件持有的资源。
 
@@ -65,20 +63,3 @@ async def shutdown_all():
             await close_vrc_core()
     finally:
         await get_vrc_client().close()
-
-
-def install_lifecycle(driver) -> bool:
-    """把本插件的启动/关闭钩子登记到给定 driver。
-
-    幂等：同一 driver 重复调用只登记一次，返回 False 表示已安装。
-    标记挂在 driver 实例上，不与全局状态耦合，便于测试与多实例场景。
-    """
-    if getattr(driver, "_vrc_toolbot_lifecycle_installed", False):
-        return False
-    driver._vrc_toolbot_lifecycle_installed = True
-    driver.on_startup(start_vrc_ws)
-    driver.on_shutdown(shutdown_all)
-    return True
-
-
-__all__ = ["install_lifecycle", "start_vrc_ws", "shutdown_all"]

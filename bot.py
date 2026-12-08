@@ -1,56 +1,40 @@
-"""统一启动入口，同时供命令行和 ASGI 的 bot:app 使用。
+"""独立运行入口（开发调试用）。
 
-本文件只是启动器：初始化 NoneBot、注册适配器、加载库插件，
-然后把生命周期交给插件包的 `install_lifecycle`。
+本仓库同时是插件包，可被其他 NoneBot 运行时以 ``load_plugin`` 加载；
+本文件用于单独启动调试。
 
-命令注册与 VRC WebSocket 启停的权威都在包根 `__init__.py`，
-此处不重复定义，避免两套实现漂移。
+NoneBot 用「文件路径相对于 cwd」推导插件模块名（见 path_to_module_name），
+因此本文件先把 cwd 上移到父目录再初始化，否则子插件会被识别成
+``plugins.xxx`` 而导致包内相对导入越界。
+
+注意：cwd 同时决定 .env 与 localstore 的数据目录，上移后它们落在
+父目录下，与「以本包为插件运行」的语义一致。
 """
 
-import importlib.util
-import sys
+import os
 from pathlib import Path
 
-import nonebot
-from nonebot.adapters.onebot.v11 import Adapter
+_PKG_DIR = Path(__file__).resolve().parent
+_PARENT = _PKG_DIR.parent
 
-# 服务和插件依赖全局 Driver，必须先完成初始化。
+# 必须早于 nonebot.init()：插件模块名与配置/数据目录都由 cwd 决定。
+os.chdir(_PARENT)
+
+import sys  # noqa: E402
+
+if str(_PARENT) not in sys.path:
+    sys.path.insert(0, str(_PARENT))
+
+import nonebot  # noqa: E402
+from nonebot.adapters.onebot.v11 import Adapter  # noqa: E402
+
 nonebot.init()
 driver = nonebot.get_driver()
 driver.register_adapter(Adapter)
 
+# 包根 __init__.py 会 require 库插件、加载子插件、登记生命周期钩子。
+nonebot.load_plugin("vrc_group_manage_toolbot")
 
-def load_toolbot_package():
-    """把仓库根作为插件包加载。
-
-    目录名含连字符，不能直接 import，因此用 spec 指定合法模块名。
-    包内使用相对导入，加载后 `services`/`utils` 均按子包解析。
-    """
-    root = Path(__file__).resolve().parent
-    spec = importlib.util.spec_from_file_location(
-        "vrc_group_manage_toolbot",
-        root / "__init__.py",
-        submodule_search_locations=[str(root)],
-    )
-    if spec is None or spec.loader is None:
-        raise RuntimeError("无法构造插件包 spec")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["vrc_group_manage_toolbot"] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-# 库插件先于业务包：业务包在导入期即 require 它们。
-nonebot.load_plugin("nonebot_plugin_localstore")
-nonebot.load_plugin("nonebot_plugin_apscheduler")
-nonebot.load_plugin("nonebot_plugin_htmlkit")
-nonebot.load_plugin("nonebot_plugin_onebot_luckperms")
-
-# 业务包：命令注册在导入时完成，生命周期由 install_lifecycle 登记。
-toolbot = load_toolbot_package()
-toolbot.install_lifecycle(driver)
-
-# 调度器启停由 nonebot-plugin-apscheduler 管理，不再重复注册钩子。
 app = nonebot.get_app()
 
 if __name__ == "__main__":

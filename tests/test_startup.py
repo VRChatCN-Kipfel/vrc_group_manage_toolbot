@@ -24,36 +24,20 @@ if str(ROOT) not in sys.path:
 
 
 class StartupConfigTests(unittest.TestCase):
-    def test_toml_uses_only_plugin_mapping(self):
+    def test_package_is_importable_as_plugin(self):
+        """仓库根即包根，包名与目录名一致，可被 NoneBot 直接加载。"""
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        config = data["tool"]["nonebot"]
-        self.assertIsInstance(config["plugins"], dict)
-        self.assertNotIn("builtin_plugins", config)
-        modules = [name for names in config["plugins"].values() for name in names]
-        self.assertEqual(len(modules), len(set(modules)))
-        self.assertTrue({
-            "nonebot_plugin_localstore", "nonebot_plugin_htmlkit",
-            "nonebot_plugin_apscheduler", "nonebot.plugins.echo",
-            "nonebot.plugins.single_session",
-        }.issubset(modules))
-        # 包化后 plugins/ 是包内子包，业务包由 bot.py 显式加载。
-        self.assertIsInstance(config.get("plugin_dirs", []), list)
-        for directory in config.get("plugin_dirs", []):
-            self.assertTrue((ROOT / directory).is_dir())
-
-    def test_installed_nonebot_reads_config_without_loading_plugins(self):
-        from nonebot.plugin.load import load_from_toml
-
-        with patch("nonebot.plugin.load.load_all_plugins", return_value=set()) as load:
-            self.assertEqual(load_from_toml(str(ROOT / "pyproject.toml")), set())
-        modules, directories = load.call_args.args
-        self.assertIn("nonebot_plugin_htmlkit", modules)
-        self.assertIn("nonebot.plugins.echo", modules)
-        # 包化后 plugins/ 是包内子包，业务包由 bot.py 显式加载。
-        self.assertEqual(directories, [])
+        self.assertIn("vrc_group_manage_toolbot", data["tool"]["setuptools"]["packages"])
+        self.assertTrue((ROOT / "__init__.py").is_file())
+        # 插件自身不声明宿主配置段。
+        self.assertNotIn("nonebot", data.get("tool", {}))
 
     def test_library_dependencies_declared_before_direct_imports(self):
-        """库插件必须在直接导入之前 require，否则加载顺序会出错。"""
+        """库插件必须在触发业务加载之前 require，否则加载顺序会出错。
+
+        业务加载点包括：导入包内子模块（ImportFrom），以及调用 nonebot.load_plugins
+        加载子插件。标准库/框架自身的导入与本约束无关。
+        """
         tree = ast.parse((ROOT / "__init__.py").read_text(encoding="utf-8"))
         declarations = {
             node.value.args[0].value: node.lineno
@@ -64,18 +48,25 @@ class StartupConfigTests(unittest.TestCase):
             and node.value.args
             and isinstance(node.value.args[0], ast.Constant)
         }
-        imports = [
-            n.lineno for n in tree.body
-            if isinstance(n, ast.ImportFrom)
-            and not (n.module or "").startswith("nonebot")
+        business = [
+            node.lineno for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.level > 0
         ]
-        self.assertTrue(imports, "包入口应有对命令模块的导入")
-        first_import = min(imports)
+        # load_plugins 的结果可能赋给变量，需遍历语句内部的调用。
+        for node in tree.body:
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr in ("load_plugins", "load_plugin")):
+                    business.append(node.lineno)
+                    break
+        self.assertTrue(business, "包入口应有业务加载点（子模块导入或 load_plugins）")
+        first_business = min(business)
         for dependency in ("nonebot_plugin_localstore",
                            "nonebot_plugin_apscheduler",
                            "nonebot_plugin_onebot_luckperms"):
             with self.subTest(dependency=dependency):
                 self.assertIn(dependency, declarations)
-                self.assertLess(declarations[dependency], first_import)
+                self.assertLess(declarations[dependency], first_business)
 
 
