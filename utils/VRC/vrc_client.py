@@ -163,6 +163,19 @@ class VRCClient:
             "DELETE", f"/groups/{group_id}/invites/{user_id}",
         )
 
+    async def create_instance_announcement(self, world_id: str, instance_id: str,
+                                           title: str, message: str) -> dict:
+        # 规范要求调用者本人必须在该实例内；不在房或非群实例时服务端返回 403。
+        return await self._request(
+            "POST", f"/instances/{world_id}:{instance_id}/announce",
+            json={"title": title, "message": message},
+        )
+
+    async def get_instance_short_name(self, world_id: str, instance_id: str) -> dict:
+        return await self._request(
+            "GET", f"/instances/{world_id}:{instance_id}/shortName",
+        )
+
     async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:
         try:
             response = await self._request(

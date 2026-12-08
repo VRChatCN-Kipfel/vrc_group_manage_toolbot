@@ -258,6 +258,23 @@ class Announcement(BaseModel):
         extra = "allow"
 
 
+class InstanceShortName(BaseModel):
+    """GET /instances/{worldId}:{instanceId}/shortName 的响应。
+
+    shortName 可空而 secureName 必有，与 Instance 里两个字段的关系一致。
+    """
+    secureName: str
+    shortName: Optional[str] = None
+
+    @property
+    def token(self) -> str:
+        return self.shortName or self.secureName
+
+    @property
+    def link(self) -> str:
+        return f"https://vrch.at/{self.token}"
+
+
 class JoinRequest(BaseModel):
     userId: str
     created_at: Optional[str] = None

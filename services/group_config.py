@@ -19,6 +19,7 @@ COMMAND_DEFAULTS = {
         "gbans": False, "ginvites": False, "gsearch": False, "guninvite": False,
         "gunban": False, "grole": True, "grequests": True, "gaccept": True,
         "greject": True, "gannounce": False, "gdelannounce": False, "gaudit": False,
+        "ians": False,
         "welcome": True, "welcome_set": True,
     }.items()
 }

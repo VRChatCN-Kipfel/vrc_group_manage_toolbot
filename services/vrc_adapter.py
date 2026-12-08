@@ -8,7 +8,9 @@ from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
 from .authorization import authorize
 from .message_utils import core_error
 from ..utils import get_vrc_client
-from ..utils.VRC.vrc_models import User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry
+from ..utils.VRC.vrc_models import (
+    User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry, InstanceShortName,
+)
 
 # No unsupported whole-role-list PUT and no inferred system identity.
 READS = {
@@ -25,6 +27,7 @@ READS = {
     "get_group_audit_logs": ({"gaudit"}, [AuditLogEntry], True),
     "get_current_user": ({"vrcCheck"}, User, False),
     "search_groups_strict": ({"group_lookup"}, [Group], False),
+    "get_instance_short_name": ({"ians"}, InstanceShortName, False),
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
@@ -36,6 +39,8 @@ WRITES = {
     "reject_join_request": ("greject", "empty"),
     "create_group_announcement": ("gannounce", Announcement),
     "delete_group_announcement": ("gdelannounce", "success"),
+    # 房内公告：调用者必须人在该实例内，403 有两种成因，见 _parse 与插件层说明。
+    "create_instance_announcement": ("ians", "instance_announcement"),
 }
 _core = None
 
@@ -68,6 +73,13 @@ def _transport(name, p):
         return group + "/requests/" + quote(p["user_id"], safe=""), {"json": {"action": "accept" if name == "respond_join_request" else "reject"}}
     if name == "create_group_announcement": return group + "/announcement", {"json": {"title": p["title"], "text": p["text"]}}
     if name == "delete_group_announcement": return group + "/announcement", {}
+    if name in {"create_instance_announcement", "get_instance_short_name"}:
+        # worldId 与 instanceId 分开编码后再以冒号连接；instanceId 自身可能含
+        # ~ ( ) = - 等实例标记字符，不能整段 quote。
+        base = "/instances/" + quote(p["world_id"], safe="") + ":" + quote(p["instance_id"], safe=":~()=-")
+        if name == "get_instance_short_name":
+            return base + "/shortName", {}
+        return base + "/announce", {"json": {"title": p["title"], "message": p["message"]}}
     raise ValueError("unsupported operation")
 
 
@@ -88,6 +100,8 @@ PARAMS = {
     "reject_join_request": ("group_id", "user_id", "decision"),
     "create_group_announcement": ("group_id", "title", "text"),
     "delete_group_announcement": ("group_id", "announcement_id"),
+    "create_instance_announcement": ("world_id", "instance_id", "title", "message"),
+    "get_instance_short_name": ("world_id", "instance_id"),
 }
 
 
@@ -98,9 +112,14 @@ def _validate(name, p):
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
     if not required <= set(p): return False
     if name == "search_group_members" and (not isinstance(p.get("query"), str) or not 1 <= len(p["query"]) <= 100): return False
+    if name in {"create_instance_announcement", "get_instance_short_name"}:
+        # 这里 worldId 与 instanceId 分开传入；instanceId 不含 worldId 前缀。
+        if not _id(p.get("world_id"), "wrld_"): return False
+        if not isinstance(p.get("instance_id"), str) or not re.fullmatch(r"[A-Za-z0-9~_()=-]{1,512}", p["instance_id"]): return False
     for key in ("group_id", "user_id"):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
-    if "instance_id" in p and (not isinstance(p["instance_id"], str) or not re.fullmatch(r"wrld_[A-Za-z0-9-]+:[A-Za-z0-9~_()=-]{1,512}", p["instance_id"])): return False
+    if name == "get_instance" and (not isinstance(p.get("instance_id"), str)
+            or not re.fullmatch(r"wrld_[A-Za-z0-9-]+:[A-Za-z0-9~_()=-]{1,512}", p["instance_id"])): return False
     if "n" in p and (type(p["n"]) is not int or not 1 <= p["n"] <= 100): return False
     if "offset" in p and (type(p["offset"]) is not int or p["offset"] < 0 or p["offset"] > 999900): return False
     if "sort" in p and p["sort"] not in {"joinedAt:asc", "joinedAt:desc"}: return False
@@ -108,6 +127,7 @@ def _validate(name, p):
     if "blocked" in p and type(p["blocked"]) is not bool: return False
     for key in ("title", "text", "announcement_id"):
         if key in p and (not isinstance(p[key], str) or not p[key] or len(p[key]) > 8000): return False
+    if "message" in p and (not isinstance(p["message"], str) or not p["message"] or len(p["message"]) > 8000): return False
     if name in {"respond_join_request", "reject_join_request"}:
         return p["decision"] == ("accept" if name == "respond_join_request" else "reject")
     return True
@@ -117,6 +137,14 @@ def _parse(name, model, response):
     if response.status_code != 200: raise ProtocolError()
     if model == "empty":
         return {}  # community endpoint explicitly specifies HTTP200 with no schema
+    if model == "instance_announcement":
+        # 规范把该响应标为 Unknown：内容未描述，不能按字段断言。只要 200 且
+        # 是 JSON 就认为已受理，不臆造“公告已送达某人”这类结论。
+        try:
+            response.json()
+        except ValueError:
+            raise ProtocolError() from None
+        return {"accepted": True}
     data = response.json()
     if name == "search_groups_strict":
         if not isinstance(data, list) or any(not isinstance(item, dict) or
@@ -177,11 +205,15 @@ def build_core(client, authorization=authorize):
     methods = {"invite_user_to_group": "POST", "revoke_group_invite": "DELETE",
                "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
                "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
-               "create_group_announcement": "POST", "delete_group_announcement": "DELETE"}
+               "create_group_announcement": "POST", "delete_group_announcement": "DELETE",
+               "create_instance_announcement": "POST"}
     for name, (action, model) in WRITES.items():
         core.register_operation(OperationSpec(action.lower() + "__" + name, action, methods[name],
             lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
             lambda r, n=name, m=model: _parse(n, m, r), kind="WRITE",
+            # 房内公告为 403 显式拒绝：未在房内或非群实例时服务端不会执行，
+            # 属于可判定的未执行，不应笼统记为 outcome_unknown。
+            rejected_statuses=(403,) if name == "create_instance_announcement" else (),
             confirmation_required=action in {"gkick", "gban"}))
     for spec in role_specs.values():
         core.register_operation(spec)

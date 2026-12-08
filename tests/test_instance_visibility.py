@@ -178,5 +178,85 @@ class AdapterContractTests(unittest.TestCase):
                                 httpx.Response(404, content=b"null"))
 
 
+class InstanceAnnouncementContractTests(unittest.TestCase):
+    """房内公告：调用者必须在房内，403 有两种成因。"""
+
+    def setUp(self):
+        authorization = ModuleType(f"{_pkg_ctx.PKG}.services.authorization")
+        async def authorize(*args, **kwargs):
+            raise AssertionError("contract tests must not authorize")
+        authorization.authorize = authorize
+        utils = ModuleType(f"{_pkg_ctx.PKG}.utils")
+        utils.get_vrc_client = lambda: None
+        self.patch = patch.dict(sys.modules, {
+            f"{_pkg_ctx.PKG}.services.authorization": authorization,
+            f"{_pkg_ctx.PKG}.utils": utils,
+        })
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def test_transport_keeps_instance_marker_characters(self):
+        """instanceId 自带 ~ ( ) = 等标记字符，整段 quote 会打错路由。"""
+        path, kwargs = self.adapter._transport("create_instance_announcement", {
+            "world_id": "wrld_abc", "instance_id": "12345~group(grp_x)~region(jp)",
+            "title": "T", "message": "M",
+        })
+        self.assertEqual(path, "/instances/wrld_abc:12345~group(grp_x)~region(jp)/announce")
+        self.assertEqual(kwargs["json"], {"title": "T", "message": "M"})
+
+    def test_short_name_transport(self):
+        path, _ = self.adapter._transport("get_instance_short_name", {
+            "world_id": "wrld_abc", "instance_id": "12345~region(jp)",
+        })
+        self.assertEqual(path, "/instances/wrld_abc:12345~region(jp)/shortName")
+
+    def test_validation_rejects_split_format_mistakes(self):
+        validate = self.adapter._validate
+        self.assertTrue(validate("create_instance_announcement", {
+            "world_id": "wrld_a", "instance_id": "12345", "title": "t", "message": "m"}))
+        # instance_id 应是纯实例段，不能把 worldId 前缀重复带进来。
+        self.assertFalse(validate("create_instance_announcement", {
+            "world_id": "wrld_a", "instance_id": "wrld_a:12345", "title": "t", "message": "m"}))
+        self.assertFalse(validate("create_instance_announcement", {
+            "world_id": "not_wrld", "instance_id": "12345", "title": "t", "message": "m"}))
+        # message 必填且非空。
+        self.assertFalse(validate("create_instance_announcement", {
+            "world_id": "wrld_a", "instance_id": "12345", "title": "t", "message": ""}))
+
+    def test_unknown_schema_is_not_over_asserted(self):
+        """规范把该响应标为 Unknown：只确认 200+JSON，不臆造字段。"""
+        parsed = self.adapter._parse("create_instance_announcement", "instance_announcement",
+                                     httpx.Response(200, json={"anything": 1}))
+        self.assertEqual(parsed, {"accepted": True})
+        with self.assertRaises(self.adapter.ProtocolError):
+            self.adapter._parse("create_instance_announcement", "instance_announcement",
+                                httpx.Response(200, content=b"not-json"))
+
+    def test_403_is_known_rejection_not_unknown_outcome(self):
+        """未在房内或非群实例时服务端不执行，必须可与“结果未知”区分。"""
+        captured = {}
+        def fake_register(spec):
+            captured[spec.key] = spec
+        class FakeCore:
+            clock = staticmethod(lambda: 0.0)
+            limits = type("L", (), {"max_deadline": 1})()
+            def __init__(self, *a, **k): pass
+            def register_operation(self, spec): captured[spec.key] = spec
+            def freeze_registry(self): pass
+        original = self.adapter.VRCCore
+        self.adapter.VRCCore = FakeCore
+        try:
+            self.adapter.build_core(type("C", (), {"auth": None})(), lambda *a, **k: None)
+        finally:
+            self.adapter.VRCCore = original
+        spec = captured["ians__create_instance_announcement"]
+        self.assertEqual(spec.kind, "WRITE")
+        self.assertEqual(spec.method, "POST")
+        self.assertIn(403, spec.rejected_statuses)
+        # 其它写操作的 403 语义没有被顺带放宽。
+        self.assertEqual(captured["gkick__kick_user_from_group"].rejected_statuses, ())
+
+
 if __name__ == "__main__":
     unittest.main()

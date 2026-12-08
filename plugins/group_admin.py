@@ -560,3 +560,83 @@ async def handle_gaudit(bot: Bot, event: MessageEvent, args: Message = CommandAr
         msg += f"... 还有 {len(logs) - 20} 条日志"
 
     await send_long_message(gaudit_cmd, msg)
+
+
+# ── iannounce（房内公告） ──
+
+iannounce_cmd = on_command("iannounce", priority=5, block=True)
+
+# 服务端 403 的两种成因，用于把失败原因说清楚，而不是笼统报“失败”。
+_INSTANCE_403_HINT = (
+    "⚠️ 房内公告未能发送。VRChat 要求调用者本人必须在该实例内，"
+    "且目标必须是群实例。\n"
+    "请确认 bot 账号已在房内、且该实例由本群创建。"
+)
+
+
+@iannounce_cmd.handle()
+async def handle_iannounce(bot: Bot, event: MessageEvent, state: T_State,
+                           args: Message = CommandArg()):
+    iannounce_cmd = ProtectedMatcher(globals()["iannounce_cmd"], bot, event, "ians")
+    group_id, text = await select_target(bot, event, iannounce_cmd, "ians", args.extract_plain_text().strip())
+    iannounce_cmd.target = group_id
+    parts = text.split(maxsplit=1)
+    if len(parts) < 2:
+        await iannounce_cmd.finish(format_error(
+            "参数不足",
+            "用法: #iannounce <worldId:instanceId> <标题>\n<内容>\n"
+            "目标实例取自 #instances 输出里的 location 字段",
+        ))
+    location, body = parts[0], parts[1]
+    # 只接受已经拼好的 worldId:instanceId；不猜分隔符位置。
+    if ":" not in location:
+        await iannounce_cmd.finish(format_error(
+            "实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+    world_id, instance_id = location.split(":", 1)
+    if not world_id.startswith("wrld_") or not instance_id:
+        await iannounce_cmd.finish(format_error(
+            "实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+    lines = body.split("\n", 1)
+    title = lines[0].strip()
+    message = lines[1].strip() if len(lines) > 1 else ""
+    if not title:
+        await iannounce_cmd.finish(format_error("请提供公告标题"))
+    if not message:
+        # 规范里 message 是必填，但允许与标题同屏，不强制换行。
+        message = title
+    if len(title) > 8000 or len(message) > 8000:
+        await iannounce_cmd.finish(format_error("标题或内容过长"))
+    state["world_id"] = world_id
+    state["instance_id"] = instance_id
+    state["title"] = title
+    state["message"] = message
+    await iannounce_cmd.send(
+        f"目标 VRChat 群：{group_id}\n实例：{location}\n标题：{title}\n内容：{message}"
+    )
+
+
+@iannounce_cmd.got("confirm",
+                   prompt="⚠️ 将向该实例内所有在场用户广播此公告。回复 'yes' 确认，其他任意键取消")
+async def handle_iannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                   confirm: str = ArgPlainText()):
+    iannounce_cmd = ProtectedMatcher(globals()["iannounce_cmd"], bot, event, "ians")
+    iannounce_cmd.target = None
+    if confirm.strip().lower() != "yes":
+        await iannounce_cmd.finish("操作已取消")
+    # 房内公告不绑定 grp_ 目标，授权按来源群上下文判定。
+    allowed, error_msg = await authorize(bot, event, "ians")
+    if not allowed:
+        await iannounce_cmd.finish(error_msg)
+    await require_auth(iannounce_cmd)
+    success, data, error = await call_authorized(bot, event, "ians", None,
+        get_vrc_client().create_instance_announcement,
+        state["world_id"], state["instance_id"], state["title"], state["message"],
+    )
+    if success:
+        await iannounce_cmd.finish(format_success(
+            f"房内公告已提交：{state['title']}\n"
+            f"实例：{state['world_id']}:{state['instance_id']}"))
+    elif error and "403" in str(error):
+        await iannounce_cmd.finish(_INSTANCE_403_HINT)
+    else:
+        await iannounce_cmd.finish(format_error(error or "房内公告未发送"))

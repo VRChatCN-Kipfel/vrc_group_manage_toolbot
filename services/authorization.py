@@ -51,6 +51,7 @@ ACTIONS = {
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),
+    "ians": Action("vrc.instance.announce", "发送房内公告", bound_group=True, category="admin"),
     "gdelannounce": Action("vrc.group.announcements.delete", "删除群公告", bound_group=True, category="admin"),
     "gaudit": Action("vrc.group.audit.read", "查询群审计", bound_group=True, category="admin"),
     "bindgroup_read": Action("vrc.group.binding.read", "查询群绑定", "both"),
