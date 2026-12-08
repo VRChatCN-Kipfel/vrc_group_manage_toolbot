@@ -166,10 +166,12 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
-| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset |
+| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset；每条附带实例短链、准入状态与限制标签 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
 > `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
+>
+> 实例短链优先用 `shortName`，为空时回退到必有的 `secureName`。准入状态（可进/排队/已满/未知）只依据接口返回的 `hasCapacityForYou`、`queueEnabled`+`queueSize`、`full` 判断，**没有信号时报告“未知”，不猜成可进**。限制标签（18+/限模型等级/已排定关闭/已关闭）只描述限制，不表达是否进得去；`minimumAvatarPerformance` 为 `None` 表示不限制，不产出标签。`roleRestricted` 在社区规范中没有语义定义、且会缺失或为 null，**当前不展示**。
 
 ### 用户绑定
 

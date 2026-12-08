@@ -67,7 +67,8 @@ PARAMS = {
     "search_groups_strict": ("query", "n", "offset", "target_qq_group_id"),
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
     "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
-    "get_group_members": ("group_id", "n", "offset", "sort", "roleId"), "get_group_roles": ("group_id",),
+    "get_group_members": ("group_id", "n", "offset", "sort", "roleId"),
+    "get_group_roles": ("group_id",),
     "get_group_join_requests": ("group_id", "n", "offset", "blocked"), "get_group_audit_logs": ("group_id", "n"),
     "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
     "ban_user_from_group": ("group_id", "user_id"), "unban_user_from_group": ("group_id", "user_id"),
@@ -111,6 +112,14 @@ def _parse(name, model, response):
     if model == "success":
         if not isinstance(data, dict) or not isinstance(data.get("success"), dict) or not isinstance(data["success"].get("message"), str): raise ProtocolError()
         return {"confirmed": True}
+    if name == "get_instance":
+        # Community spec: an invalid instanceId answers HTTP 200 with literal null.
+        # That is "no such instance", not a protocol violation.
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise ProtocolError()
+        return Instance(**data)
     if name == "get_group_audit_logs":
         if not isinstance(data, dict) or not isinstance(data.get("results"), list) or type(data.get("hasNext")) is not bool: raise ProtocolError()
         data = data["results"]  # legacy facade list; full completeness belongs to later phase
@@ -146,7 +155,8 @@ def build_core(client, authorization=authorize):
                 lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
                 lambda r, n=name, m=model: _parse(n, m, r), target_required=target,
                 qq_target_param="target_qq_group_id" if action in {"group_lookup", "bindgroup_manage"} else None))
-    methods = {"invite_user_to_group": "POST", "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
+    methods = {"invite_user_to_group": "POST", "revoke_group_invite": "DELETE",
+               "kick_user_from_group": "DELETE", "ban_user_from_group": "POST",
                "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
                "create_group_announcement": "POST", "delete_group_announcement": "DELETE"}
     for name, (action, model) in WRITES.items():

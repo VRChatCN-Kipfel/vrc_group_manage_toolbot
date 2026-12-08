@@ -62,7 +62,13 @@ class User(BaseModel):
 
 
 class Instance(BaseModel):
-    """实例模型"""
+    """实例模型。
+
+    只声明展示与准入判断真正用到的字段；其余字段仍由 extra="allow" 保留。
+    accessType 是 type/groupAccessType/canRequestInvite 折叠后的值
+    （public/friends/friendsPlus/group/groupPlus/groupPublic/invite/invitePlus），
+    与 groupAccessType（members/plus/public）不是同一层概念，不要互相替代。
+    """
     id: str = Field(alias="instanceId")
     worldId: str = Field(default="", alias="world")
     worldName: Optional[str] = None
@@ -76,6 +82,24 @@ class Instance(BaseModel):
     n_users: Optional[List[dict]] = None
     instanceCreatorDisplayName: Optional[str] = None
     created_at: Optional[datetime] = None
+    # ── 展示与准入 ──
+    accessType: Optional[str] = None
+    # shortName 可空，secureName 必有；短链回退顺序见 instance_link()。
+    shortName: Optional[str] = None
+    secureName: Optional[str] = None
+    active: Optional[bool] = None
+    ageGate: Optional[bool] = None
+    # 社区规范里 roleRestricted 没有任何 description，且 #307/#323/#324 记录它会
+    # 因实例类型不同而不返回、也可能为 null。语义未确认前只保留字段，不用于展示。
+    roleRestricted: Optional[bool] = None
+    # 限模型性能等级：Good/Medium/Poor/None。在 LimitedInstance 中必返回。
+    minimumAvatarPerformance: Optional[str] = None
+    queueEnabled: Optional[bool] = None
+    queueSize: Optional[int] = None
+    hasCapacityForYou: Optional[bool] = None
+    full: Optional[bool] = None
+    # 保留原始字符串：只用于判断“是否已排定关闭”，不参与时间运算。
+    closedAt: Optional[str] = None
     
     @field_validator("n_users", mode="before")
     def normalize_n_users(cls, v):
@@ -91,6 +115,41 @@ class Instance(BaseModel):
     def display_count(self) -> str:
         cap = self.capacity or "?"
         return f"{self.userCount}/{cap}"
+
+    @property
+    def instance_link(self) -> Optional[str]:
+        """实例短链；shortName 可空，回退到必有的 secureName。"""
+        token = self.shortName or self.secureName
+        return f"https://vrch.at/{token}" if token else None
+
+    @property
+    def access_state(self) -> str:
+        """单值准入判断；未知一律回落到“未知”，不猜可进。"""
+        if self.hasCapacityForYou is True:
+            return "可进"
+        if self.queueEnabled and self.queueSize:
+            return f"排队{self.queueSize}"
+        if self.hasCapacityForYou is False or self.full:
+            return "已满"
+        return "未知"
+
+    @property
+    def access_notes(self) -> list:
+        """准入限制标签，空列表表示没有已知限制。
+
+        只描述限制，不表达“是否进得去”；后者由 access_state 单独给出。
+        """
+        notes = []
+        if self.ageGate:
+            notes.append("18+")
+        # "None" 表示不限制，与字段缺失/可空一样都不产出标签。
+        if self.minimumAvatarPerformance and self.minimumAvatarPerformance != "None":
+            notes.append(f"限模型 {self.minimumAvatarPerformance}")
+        if self.closedAt:
+            notes.append("已排定关闭")
+        if self.active is False:
+            notes.append("已关闭")
+        return notes
     
     @field_validator("worldId", mode="before")
     def extract_world_id(cls, v):
