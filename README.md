@@ -16,17 +16,63 @@
 
 ---
 
-## 快速开始
+## 安装
 
-### 1. 安装依赖
+本仓库本身是一个 NoneBot 插件包（仓库根即包根，含 `__init__.py`）。三种使用方式按需选择。
+
+### 方式一：nb-cli 安装（推荐）
+
+在**你的 NoneBot 项目目录**下执行，`nb-cli` 会自动装好依赖并写入加载列表：
+
+```bash
+# 从 git 安装（指定分支）
+nb plugin install -- "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
+
+# 或从本地路径安装（可继续改代码）
+nb plugin install -- "-e" "/path/to/vrc_group_manage_toolbot"
+```
+
+`--` 之后的参数会原样透传给 pip。安装完成后，宿主仍需在 `bot.py` 中
+`nonebot.load_plugin("vrc_group_manage_toolbot")`，或在 `pyproject.toml` 的
+`[tool.nonebot.plugins]` 里声明。
+
+### 方式二：pip 安装
+
+```bash
+pip install "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
+# 或本地可编辑安装
+pip install -e /path/to/vrc_group_manage_toolbot
+```
+
+依赖由包的 `pyproject.toml` 声明，pip 会自动安装（含 OBLP）。
+
+### 方式三：作为 git 子模块引入
+
+适合需要跟随上游更新、或与其他自研插件共存的场景：
+
+```bash
+git submodule add -b master \
+  https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git \
+  vrc_group_manage_toolbot
+```
+
+子模块目录名就是包名，宿主可直接 `nonebot.load_plugin("vrc_group_manage_toolbot")`。
+注意宿主的**工作目录必须在子模块的父级**，否则 NoneBot 推导出的模块名会缺少包前缀，
+导致包内相对导入失败（这是 `path_to_module_name` 基于 cwd 计算导致的）。
+
+### 手动安装依赖（不使用 pip 安装时）
 
 ```bash
 pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0" "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3"
 ```
 
-### 2. 配置环境变量
+---
 
-复制 `.env.example` 为 `.env`，填写以下字段：
+## 配置与启动
+
+### 配置环境变量
+
+复制 `.env.example` 为 `.env`（放在**宿主的运行根目录**），填写：
 
 ```ini
 # VRChat API 凭据
@@ -45,36 +91,49 @@ NICKNAME=["Bot昵称"]
 
 配置官方 LuckPerms 服务及 OBLP 连接，参见 [配置指南](CONFIG_GUIDE.md)。SUPERUSERS 只引导权限管理授权，不自动开放业务节点。
 
-### 3. 启动 Bot
+`.env` 与 `data/`、`config/` 的位置由 localstore 决定（默认在运行根的对应子目录；
+`LOCALSTORE_USE_CWD=true` 时跟随当前工作目录）。插件升级不会覆盖用户配置：
+首次运行从包内模板复制到用户配置目录，之后由用户维护。
 
-在仓库根目录执行：
+### 启动
+
+**独立运行**（本仓库自带调试入口）：
 
 ```bash
 python bot.py
 ```
 
-旧目录布局升级时，请将原 `vrc-group-manage-toolbot/` 下的本地环境配置和 `data/` 一并迁移到仓库根目录，并将启动工作目录改为仓库根目录。不要覆盖或丢弃已有登录及绑定数据。
+该入口会先把工作目录上移到父级再初始化，以保证 NoneBot 正确推导插件模块名。
+若你的部署方式是把本仓库直接 clone 成项目目录，从仓库根执行即可。
 
-**作为插件被其他运行时引用**：本仓库根目录即插件包根（含 `__init__.py`，命令注册与生命周期都在其中）。其他 NoneBot 运行时把它当包加载后，调用 `install_lifecycle(driver)` 即可获得 VRC WebSocket 启停与资源关闭顺序，不需要复制本仓库的 `bot.py`：
+**作为宿主插件运行**：宿主在 `bot.py` 中加载即可：
 
 ```python
-spec = importlib.util.spec_from_file_location(
-    "vrc_toolbot", "<本仓库路径>/__init__.py",
-    submodule_search_locations=["<本仓库路径>"])
-plugin = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plugin)
-plugin.install_lifecycle(driver)   # 幂等
+import nonebot
+from nonebot.adapters.onebot.v11 import Adapter
+
+nonebot.init()
+driver = nonebot.get_driver()
+driver.register_adapter(Adapter)
+
+nonebot.load_plugin("vrc_group_manage_toolbot")
+app = nonebot.get_app()
+
+if __name__ == "__main__":
+    nonebot.run()
 ```
 
-目录名含连字符时不能直接 `import`，用上面的 `spec` 方式指定合法模块名即可。
+插件包根 `__init__.py` 已完成：`require` 三个库插件、用 `load_plugins` 加载
+`plugins/` 下的 6 个子插件、注册 VRC WebSocket 启停与资源关闭顺序的钩子。
+宿主不需要再写任何生命周期代码。
 
-ASGI 部署可使用 `bot:app`，同样必须以仓库根目录作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
+ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
 
-调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。不要再为同一调度器重复注册启停钩子。
+调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。
 
 看到 `Uvicorn running on http://127.0.0.1:40796` 表示服务器已启动，监听地址以实际环境配置为准。
 
-### 4. 配置 NapCatQQ
+### 配置 NapCatQQ
 
 1. 下载 [NapCatQQ](https://github.com/NapNeko/NapCatQQ)
 2. 用 Bot QQ 号扫码登录
@@ -163,14 +222,13 @@ ASGI 部署可使用 `bot:app`，同样必须以仓库根目录作为工作目�
 ## 项目结构
 
 ```text
-VRChat-Group-Instance-Manage/   # 仓库根即插件包根
-├── __init__.py             # 包入口：命令注册 + 生命周期（权威）
-├── bot.py                  # 独立运行入口（宿主职责：init + 加载 + install_lifecycle）
-├── pyproject.toml          # 项目配置
-├── .env                    # 环境配置（不提交）
+vrc_group_manage_toolbot/     # 仓库根 = 插件包根（目录名即包名）
+├── __init__.py             # 包入口：require 库插件 + 加载子插件 + 生命周期钩子
+├── bot.py                  # 独立运行入口（仅调试用，宿主不需要它）
+├── pyproject.toml          # 包元数据与依赖声明
 ├── .env.example            # 配置模板
 │
-├── plugins/                # 命令处理器（包内子包）
+├── plugins/                # 子插件（由包入口用 nonebot.load_plugins 加载）
 │   ├── group_manager.py    # 查询命令 + 登录/2FA
 │   ├── group_admin.py      # 群管理命令（12个）
 │   ├── user_bind.py        # 用户绑定命令（5个）
@@ -187,7 +245,7 @@ VRChat-Group-Instance-Manage/   # 仓库根即插件包根
 │   ├── message_utils.py    # 消息格式化/分段
 │   ├── user_binding.py     # 绑定数据持久化
 │   ├── group_config.py     # 每群独立配置
-│   ├── global_config.py    # 全局配置（经 localstore 读写）
+│   ├── global_config.py    # 全局配置
 │   ├── group_target.py     # 群目标解析（ID/短码/链接）
 │   ├── group_roles.py      # 单角色服务
 │   ├── html_render.py      # HTML 渲染服务
@@ -202,16 +260,15 @@ VRChat-Group-Instance-Manage/   # 仓库根即插件包根
 │       ├── vrc_models.py   # Pydantic 数据模型
 │       └── vrc_ws.py       # VRChat pipeline WebSocket 监听
 │
-├── docs/                   # 文档目录
-│   ├── HTML_RENDER.md            # HTML 渲染使用指南
-│   ├── SCHEDULER_USAGE.md        # 定时任务调度器使用指南
-│   └── README.md                 # 文档索引
+├── assets/                 # 渲染模板（随包分发）
+├── config/                 # 默认配置模板（随包分发，用户配置由 localstore 管理）
 │
-└── data/                   # 运行时数据（不提交，位置由 localstore 决定）
-    └── vrc_toolbot/
-        ├── bindings.json
-        └── group_configs.json
+└── tests/                  # 离线测试
 ```
+
+运行时数据不在本仓库内：`.env` 与 `data/` 位于**宿主**的运行根，位置由
+nonebot-plugin-localstore 决定（`data/vrc_toolbot/` 下有 `bindings.json`、
+`group_configs.json`）。
 
 ---
 

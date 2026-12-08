@@ -23,3 +23,8 @@ cache/
 
 # AgentTeams 工具运行时目录
 .agent-teams/
+
+# Python 构建产物
+build/
+dist/
+*.egg-info/
