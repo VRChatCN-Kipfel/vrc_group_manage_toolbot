@@ -316,3 +316,115 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(roles.ProtocolError): roles._parse(kind, httpx.Response(200, json=data))
         self.assertFalse(roles._validate("add", {"group_id": "grp_x", "user_id": "usr_x", "roleIds": []}))
         self.assertFalse(roles._validate("remove", {"group_id": "grp_x", "user_id": "usr_x", "role_id": "grol_x/path"}))
+
+
+class RoleDefinitionTests(unittest.IsolatedAsyncioTestCase):
+    """角色定义 CRUD，与成员角色归属是两条路径。"""
+
+    async def asyncSetUp(self):
+        self.bot = SimpleNamespace(self_id="12345")
+        self.event = SimpleNamespace(user_id=67890, group_id=11111)
+        self.sends = []
+        self.roles_state = [
+            {"id": "grol_plain", "name": "Plain", "groupId": "grp_test"},
+            {"id": "grol_admin", "name": "Admin", "groupId": "grp_test",
+             "isManagementRole": True},
+            {"id": "grol_default", "name": "Default", "groupId": "grp_test",
+             "defaultRole": True},
+        ]
+        async def authorize(bot, event, action, **context):
+            return True, ""
+        async def send(lease, spec, params):
+            path, kwargs = roles.role_transport(spec.key, params)
+            self.sends.append((spec.method, path, kwargs))
+            if spec.method == "GET":
+                return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+            if spec.method == "POST":
+                created = {"id": "grol_new", "name": kwargs["json"]["name"],
+                           "groupId": params["group_id"]}
+                self.roles_state.append(created)
+                return httpx.Response(200, json=created)
+            if spec.method == "DELETE":
+                self.roles_state = [r for r in self.roles_state
+                                    if r["id"] != params["role_id"]]
+                return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+            return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+        self.core = VRCCore(Session(), send, authorize, limits=Limits(min_interval=.001))
+        # CRUD 的前置读取与删除读回都走 list，必须一并注册。
+        for spec in roles.role_operations():
+            self.core.register_operation(spec)
+        self.core.freeze_registry()
+        self.addAsyncCleanup(self.core.close)
+        self.definition = roles.RoleDefinitionService(self.core)
+
+    async def test_create_sends_name_and_permissions(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_create(
+            source, "grp_test", "New", permissions=["group-audit-view"])
+        # 创建不需要前置读取，预览阶段不应发出任何请求。
+        self.assertEqual(self.sends, [])
+        result, message = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        create = [s for s in self.sends if s[0] == "POST"][0]
+        self.assertEqual(create[1], "/groups/grp_test/roles")
+        self.assertEqual(create[2]["json"]["name"], "New")
+        self.assertEqual(create[2]["json"]["permissions"], ["group-audit-view"])
+        # 未提供的可选字段不应出现。
+        self.assertNotIn("description", create[2]["json"])
+        self.assertIn("grol_new", message)
+
+    async def test_update_requires_name_even_when_unchanged(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_update(
+            source, "grp_test", "grol_plain", permissions=["group-members-viewall"])
+        result, _ = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        put = [s for s in self.sends if s[0] == "PUT"][0]
+        self.assertEqual(put[1], "/groups/grp_test/roles/grol_plain")
+        # UpdateGroupRoleRequest 要求 name；未改名也要带上原名。
+        self.assertEqual(put[2]["json"]["name"], "Plain")
+
+    async def test_delete_refuses_management_and_default_roles(self):
+        source = self.core.source(self.bot, self.event)
+        for reference, keyword in (("grol_admin", "管理角色"), ("grol_default", "默认角色")):
+            with self.subTest(reference=reference):
+                with self.assertRaises(roles.RoleError) as caught:
+                    await self.definition.prepare_delete(source, "grp_test", reference)
+                self.assertIn(keyword, str(caught.exception))
+        # 拒绝发生在 prepare 阶段，不应产生任何 DELETE。
+        self.assertFalse([s for s in self.sends if s[0] == "DELETE"])
+
+    async def test_delete_plain_role_and_readback(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_delete(source, "grp_test", "grol_plain")
+        result, message = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        delete = [s for s in self.sends if s[0] == "DELETE"][0]
+        self.assertEqual(delete[1], "/groups/grp_test/roles/grol_plain")
+        # 读回确认角色已不存在。
+        self.assertIn("读回", message)
+        self.assertNotIn("仍包含", message)
+
+    def test_wildcard_permission_is_rejected(self):
+        """'*' 是全权限通配，聊天命令不提供。"""
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["*"]}))
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["group-fake-node"]}))
+        self.assertTrue(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["group-audit-view"]}))
+        # 重复权限也拒绝，避免无意义的重复项。
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R",
+            "permissions": ["group-audit-view", "group-audit-view"]}))
+
+    def test_required_fields_per_kind(self):
+        self.assertTrue(roles._validate("delete", {"group_id": "grp_a", "name": "R",
+                                                   "role_id": "grol_x"}))
+        # delete/update 必须带 role_id；create 必须不带。
+        self.assertFalse(roles._validate("delete", {"group_id": "grp_a", "name": "R"}))
+        self.assertFalse(roles._validate("create", {"group_id": "grp_a", "name": "R",
+                                                    "role_id": "grol_x"}))
+        # 未声明的字段不能塞进来。
+        self.assertFalse(roles._validate("create", {"group_id": "grp_a", "name": "R",
+                                                    "isManagementRole": True}))

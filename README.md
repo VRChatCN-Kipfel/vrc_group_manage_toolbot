@@ -212,12 +212,17 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
 | `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
 | `#grole [目标] list/show/add/remove` | `#grole grp_x add usr_x grol_x` | 精确角色ID或名称；add/remove预览后yes，单角色操作，不提供set/CAS |
+| `#grole [目标] new <名称> [perm=a,b] [desc=说明]` | `#grole new VIP perm=group-instance-plus-create` | 创建角色；不自动授予任何成员 |
+| `#grole [目标] edit <角色> [name=新名] [perm=a,b] [desc=说明]` | `#grole edit grol_x perm=group-audit-view` | 修改角色定义；`perm=` 是**整体替换**，不是增量 |
+| `#grole [目标] del <角色>` | `#grole del grol_x` | 删除角色定义；管理角色与默认角色会被拒绝 |
 | `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
 | `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 替换选定群的当前公告，不是新增帖子；二次确认 |
 | `#gdelannounce <公告ID>` | 旧格式只提示未执行 | 按ID删除路径未获协议支持，不静默改为删除当前公告 |
 | `#gaudit` | 直接发送 | 查看**选定目标**的群组审核日志（最近50条） |
+
+> **`#grole` 的两条路径**：`add`/`remove` 改的是**某成员的角色归属**；`new`/`edit`/`del` 改的是**角色定义本身**。`perm=` 只接受规范里的 `group-*` 权限名，**不支持 `"*"` 通配**（那等于一次把群交出去）；拼错的值会直接拒绝而不是静默丢弃。删除前会读一次角色定义，`isManagementRole` 或 `defaultRole` 为真时拒绝执行，避免 bot 自己失权。`edit` 修改管理角色的权能集合同样会被拒绝。
 | `#iannounce <worldId:instanceId> <标题>`<br>`<内容>` | 实例标识取自 `#instances` 的 location | 向**房内**在场用户广播公告；与 `#gannounce` 的群公告不是同一接口 |
 | `#gposts [目标] [页] [public_only=true] [contains=...]` | 默认20条远端当前页 | 列出群帖；`public_only` 是远端筛选，`contains` 仅当前页 |
 | `#gpost [目标] [public] [notify] [role=grol_x] <标题>`<br>`<内容>` | 标题后换行接正文 | 发布群帖；`group`/`public` 控制可见范围，二次确认 |

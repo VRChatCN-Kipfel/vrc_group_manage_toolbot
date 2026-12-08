@@ -6,7 +6,7 @@ from nonebot.typing import T_State
 from ..services.group_target import resolve_group_target, split_target
 from ..services.message_utils import ProtectedMatcher, authorize_bounded, send_long_message
 from ..services.vrc_adapter import get_vrc_core
-from ..services.group_roles import RoleService, RoleError
+from ..services.group_roles import RoleService, RoleDefinitionService, RoleError, GROUP_PERMISSIONS
 
 
 grole_cmd = on_command("grole", priority=5, block=True)
@@ -48,13 +48,63 @@ async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Mess
             role = await service.show(source, group, reference[1])
             await matcher.finish(f"群：{group}\n角色：{role['name']}\nID：{role['id']}")
             return
+        if kind in {"new", "edit", "del"}:
+            definition = RoleDefinitionService(core)
+            if kind == "new":
+                # #grole [目标] new <名称> [perm=a,b] [desc=说明]
+                if len(parts) < 2:
+                    raise RoleError("用法：#grole [群目标] new <名称> [perm=权限1,权限2] [desc=说明]")
+                name, perms, desc = _parse_crud_args(parts[1], parts[2] if len(parts) > 2 else "")
+                plan = await definition.prepare_create(source, group, name,
+                                                       permissions=perms, description=desc)
+            elif kind == "del":
+                if len(parts) != 2:
+                    raise RoleError("用法：#grole [群目标] del <角色ID或精确名称>")
+                plan = await definition.prepare_delete(source, group, parts[1])
+            else:
+                if len(parts) < 2:
+                    raise RoleError("用法：#grole [群目标] edit <角色ID或精确名称> [name=新名] "
+                                    "[perm=权限1,权限2] [desc=说明]")
+                reference, tail = parts[1], parts[2] if len(parts) > 2 else ""
+                new_name, perms, desc = _parse_crud_args(tail, "", name_only=True)
+                plan = await definition.prepare_update(source, group, reference,
+                                                       name=new_name, permissions=perms,
+                                                       description=desc)
+            state["role_plan"] = plan
+            state["role_crud"] = True
+            await matcher.send(plan.preview())
+            return
         if kind not in {"add", "remove"} or len(parts) != 3:
-            raise RoleError("用法：#grole [群目标] list/show/add/remove；add/remove <usr_用户ID> <角色ID或精确名称>")
+            raise RoleError(
+                "用法：#grole [群目标] list / show / add / remove / new / edit / del\n"
+                "add|remove <usr_用户ID> <角色ID或精确名称>\n"
+                "new <名称> [perm=a,b] [desc=说明]\n"
+                "edit <角色> [name=新名] [perm=a,b] [desc=说明]\n"
+                "del <角色>")
         plan = await service.prepare(source, group, parts[1], parts[2], kind)
         state["role_plan"] = plan
         await matcher.send(plan.preview())
     except (ValueError, PermissionError) as error:
         await matcher.finish(str(error))
+
+
+def _parse_crud_args(head, tail, name_only=False):
+    """解析 perm=/desc=/name= 修饰；未知权限直接拒绝而不是静默丢弃。"""
+    name, perms, desc = (None if name_only else head.strip()), None, None
+    unknown = []
+    for token in (head if name_only else tail).split():
+        if token.startswith("perm="):
+            perms = [p for p in token[5:].split(",") if p]
+            unknown.extend(p for p in perms if p not in GROUP_PERMISSIONS)
+        elif token.startswith("desc="):
+            desc = token[5:]
+        elif token.startswith("name="):
+            name = token[5:]
+    if unknown:
+        # "*" 与拼错的值都会落在这里；不猜测用户意图。
+        raise RoleError("不支持的权限：" + ", ".join(sorted(set(unknown)))
+                        + "\n可授予权限见规范 group-* 列表；不支持 \"*\" 通配")
+    return name, perms, desc
 
 
 @grole_cmd.got("confirm")
@@ -66,7 +116,9 @@ async def handle_grole_confirm(bot: Bot, event: MessageEvent, state: T_State, co
         return
     try:
         core = get_vrc_core()
-        result, message = await RoleService(core).apply(core.source(bot, event), plan)
+        # 成员归属与角色定义是两条路径，各自有自己的 apply 语义。
+        service = RoleDefinitionService(core) if state.get("role_crud") else RoleService(core)
+        result, message = await service.apply(core.source(bot, event), plan)
         # Final delivery separately rechecks the same canonical grole permission.
         await matcher.finish(f"群：{plan.request.canonical_target}\n请求：{result.request_id}\n状态：{result.status}\n{message}")
     except (ValueError, PermissionError) as error:
