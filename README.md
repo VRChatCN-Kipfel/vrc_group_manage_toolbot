@@ -47,15 +47,28 @@ NICKNAME=["Bot昵称"]
 
 ### 3. 启动 Bot
 
-在仓库根目录执行（`pyproject.toml` 所在目录）：
+在仓库根目录执行：
 
 ```bash
-python run.py
+python bot.py
 ```
 
 旧目录布局升级时，请将原 `vrc-group-manage-toolbot/` 下的本地环境配置和 `data/` 一并迁移到仓库根目录，并将启动工作目录改为仓库根目录。不要覆盖或丢弃已有登录及绑定数据。
 
-`python bot.py` 使用同一套初始化逻辑；ASGI 部署可使用 `bot:app`，同样必须以仓库根目录作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
+**作为插件被其他运行时引用**：本仓库根目录即插件包根（含 `__init__.py`，命令注册与生命周期都在其中）。其他 NoneBot 运行时把它当包加载后，调用 `install_lifecycle(driver)` 即可获得 VRC WebSocket 启停与资源关闭顺序，不需要复制本仓库的 `bot.py`：
+
+```python
+spec = importlib.util.spec_from_file_location(
+    "vrc_toolbot", "<本仓库路径>/__init__.py",
+    submodule_search_locations=["<本仓库路径>"])
+plugin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(plugin)
+plugin.install_lifecycle(driver)   # 幂等
+```
+
+目录名含连字符时不能直接 `import`，用上面的 `spec` 方式指定合法模块名即可。
+
+ASGI 部署可使用 `bot:app`，同样必须以仓库根目录作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
 
 调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。不要再为同一调度器重复注册启停钩子。
 
@@ -150,19 +163,20 @@ python run.py
 ## 项目结构
 
 ```text
-VRChat-Group-Instance-Manage/
-├── bot.py                  # Bot 入口
-├── run.py                  # 开发启动脚本
+VRChat-Group-Instance-Manage/   # 仓库根即插件包根
+├── __init__.py             # 包入口：命令注册 + 生命周期（权威）
+├── bot.py                  # 独立运行入口（宿主职责：init + 加载 + install_lifecycle）
 ├── pyproject.toml          # 项目配置
 ├── .env                    # 环境配置（不提交）
 ├── .env.example            # 配置模板
 │
-├── plugins/                # 命令插件
+├── plugins/                # 命令处理器（包内子包）
 │   ├── group_manager.py    # 查询命令 + 登录/2FA
 │   ├── group_admin.py      # 群管理命令（12个）
 │   ├── user_bind.py        # 用户绑定命令（5个）
 │   ├── config_manager.py   # 配置管理
-│   └── group_bind.py       # 群组绑定命令
+│   ├── group_bind.py       # 群组绑定命令
+│   └── group_roles.py      # 单角色管理
 │
 ├── services/               # 服务层（插件 ↔ 后端）
 │   ├── vrc_core.py         # 有界队列/租约授权/内存回执/WS公开端口
@@ -173,6 +187,9 @@ VRChat-Group-Instance-Manage/
 │   ├── message_utils.py    # 消息格式化/分段
 │   ├── user_binding.py     # 绑定数据持久化
 │   ├── group_config.py     # 每群独立配置
+│   ├── global_config.py    # 全局配置（经 localstore 读写）
+│   ├── group_target.py     # 群目标解析（ID/短码/链接）
+│   ├── group_roles.py      # 单角色服务
 │   ├── html_render.py      # HTML 渲染服务
 │   └── scheduler_service.py # 定时任务调度器
 │
@@ -182,16 +199,18 @@ VRChat-Group-Instance-Manage/
 │       ├── auth_session.py # 候选认证、提交、会话及资源所有权
 │       ├── cookie_store.py # 敏感Cookie jar私有原子存储
 │       ├── vrc_config.py   # 配置模型
-│       └── vrc_models.py   # Pydantic 数据模型
+│       ├── vrc_models.py   # Pydantic 数据模型
+│       └── vrc_ws.py       # VRChat pipeline WebSocket 监听
 │
 ├── docs/                   # 文档目录
 │   ├── HTML_RENDER.md            # HTML 渲染使用指南
 │   ├── SCHEDULER_USAGE.md        # 定时任务调度器使用指南
 │   └── README.md                 # 文档索引
 │
-└── data/                   # 运行时数据（不提交）
-    ├── bindings.json
-    └── group_configs.json
+└── data/                   # 运行时数据（不提交，位置由 localstore 决定）
+    └── vrc_toolbot/
+        ├── bindings.json
+        └── group_configs.json
 ```
 
 ---
