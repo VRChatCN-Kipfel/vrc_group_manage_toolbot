@@ -139,6 +139,30 @@ class VRCClient:
         )
         return [GroupMember(**item) for item in response]
 
+    async def get_group_bans(self, group_id: str, n: int = 60, offset: int = 0) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/bans", params={"n": n, "offset": offset},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def get_group_invites(self, group_id: str, n: int = 60, offset: int = 0) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/invites", params={"n": n, "offset": offset},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def search_group_members(self, group_id: str, query: str) -> List[GroupMember]:
+        # Community response wraps the page in {results, total}; not a bare list.
+        response = await self._request(
+            "GET", f"/groups/{group_id}/members/search", params={"query": query},
+        )
+        return [GroupMember(**item) for item in response["results"]]
+
+    async def revoke_group_invite(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/invites/{user_id}",
+        )
+
     async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:
         try:
             response = await self._request(

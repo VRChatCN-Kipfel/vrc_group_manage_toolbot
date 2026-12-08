@@ -17,6 +17,9 @@ READS = {
     "get_group": ({"instances", "bindgroup_manage"}, Group, True),
     "get_group_instances": ({"instances"}, [Instance], True),
     "get_group_members": ({"gmembers"}, [GroupMember], True),
+    "get_group_bans": ({"gbans"}, [GroupMember], True),
+    "get_group_invites": ({"ginvites"}, [GroupMember], True),
+    "search_group_members": ({"gsearch"}, [GroupMember], True),
     "get_group_roles": ({"grole"}, [GroupRole], True),
     "get_group_join_requests": ({"grequests"}, [GroupMember], True),
     "get_group_audit_logs": ({"gaudit"}, [AuditLogEntry], True),
@@ -25,6 +28,7 @@ READS = {
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
+    "revoke_group_invite": ("guninvite", "success"),
     "kick_user_from_group": ("gkick", "success"),
     "ban_user_from_group": ("gban", GroupMember),
     "unban_user_from_group": ("gunban", GroupMember),
@@ -50,6 +54,10 @@ def _transport(name, p):
     if name == "get_group_instances": return group + "/instances", {}
     if name == "get_group_roles": return group + "/roles", {}
     if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
+    if name == "get_group_bans": return group + "/bans", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
+    if name == "get_group_invites": return group + "/invites", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
+    if name == "search_group_members": return group + "/members/search", {"params": {"query": p["query"]}}
+    if name == "revoke_group_invite": return group + "/invites/" + quote(p["user_id"], safe=""), {}
     if name == "get_group_join_requests": return group + "/requests", {"params": {"n": p.get("n", 60), "offset": p.get("offset", 0), **({"blocked": p["blocked"]} if "blocked" in p else {})}}
     if name == "get_group_audit_logs": return group + "/auditLogs", {"params": {"n": p.get("n", 50), "offset": 0}}
     if name == "invite_user_to_group": return group + "/invites", {"json": {"userId": p["user_id"]}}
@@ -68,6 +76,10 @@ PARAMS = {
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
     "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
     "get_group_members": ("group_id", "n", "offset", "sort", "roleId"),
+    "get_group_bans": ("group_id", "n", "offset"),
+    "get_group_invites": ("group_id", "n", "offset"),
+    "search_group_members": ("group_id", "query"),
+    "revoke_group_invite": ("group_id", "user_id"),
     "get_group_roles": ("group_id",),
     "get_group_join_requests": ("group_id", "n", "offset", "blocked"), "get_group_audit_logs": ("group_id", "n"),
     "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
@@ -85,6 +97,7 @@ def _validate(name, p):
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
     if not required <= set(p): return False
+    if name == "search_group_members" and (not isinstance(p.get("query"), str) or not 1 <= len(p["query"]) <= 100): return False
     for key in ("group_id", "user_id"):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
     if "instance_id" in p and (not isinstance(p["instance_id"], str) or not re.fullmatch(r"wrld_[A-Za-z0-9-]+:[A-Za-z0-9~_()=-]{1,512}", p["instance_id"])): return False
@@ -123,6 +136,12 @@ def _parse(name, model, response):
     if name == "get_group_audit_logs":
         if not isinstance(data, dict) or not isinstance(data.get("results"), list) or type(data.get("hasNext")) is not bool: raise ProtocolError()
         data = data["results"]  # legacy facade list; full completeness belongs to later phase
+    if name == "search_group_members":
+        # Community spec wraps the page in {results, total}; it is not a bare list.
+        if (not isinstance(data, dict) or not isinstance(data.get("results"), list)
+                or type(data.get("total")) is not int):
+            raise ProtocolError()
+        data = data["results"]
     if isinstance(model, list):
         if not isinstance(data, list): raise ProtocolError()
         return [model[0](**item) for item in data]

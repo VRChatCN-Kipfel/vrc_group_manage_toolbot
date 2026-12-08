@@ -1,6 +1,6 @@
-"""实例展示层的纯离线性状测试。
+"""实例展示层与 A 档新增端点的纯离线性状测试。
 
-不联网、不构造真实 Core：只验证模型派生值与 getInstance 的 null 响应边界。
+不联网、不构造真实 Core：只验证模型派生值、报告字段解析边界与传输契约。
 """
 
 from pathlib import Path
@@ -81,8 +81,30 @@ class InstanceDerivedValueTests(unittest.TestCase):
         self.assertEqual(detail.worldName, "Test World")
 
 
+class GroupMemberNameTests(unittest.TestCase):
+    def test_display_name_reads_nested_limited_user(self):
+        member = models.GroupMember(id="gmem_1", groupId="grp_a", userId="usr_b",
+                                    user={"displayName": "Rainy"})
+        self.assertEqual(member.display_name, "Rainy")
+
+    def test_display_name_absent_on_single_user_fetch(self):
+        # 单查成员时 user 为 null，不能伪造显示名。
+        member = models.GroupMember(id="gmem_1", groupId="grp_a", userId="usr_b", user=None)
+        self.assertIsNone(member.display_name)
+        self.assertIsNone(models.GroupMember(id="g", groupId="grp_a", userId="u",
+                                             user={"displayName": ""}).display_name)
+
+    def test_contains_filter_matches_display_name(self):
+        members = [
+            models.GroupMember(id="1", groupId="grp_a", userId="usr_1", user={"displayName": "Rainy"}),
+            models.GroupMember(id="2", groupId="grp_a", userId="usr_2", user={"displayName": "Sunny"}),
+        ]
+        view = models.page_view(members, 1, 20, local=True, contains="rain")
+        self.assertEqual([m.userId for m in view.items], ["usr_1"])
+
+
 class AdapterContractTests(unittest.TestCase):
-    """适配层的固定契约，直接对纯函数断言。"""
+    """新增端点的传输路径与校验属于固定契约，直接对适配层断言。"""
 
     def setUp(self):
         # vrc_adapter 在导入期就会 require 真 OBLP，并向上拿 utils 客户端工厂。
@@ -100,6 +122,48 @@ class AdapterContractTests(unittest.TestCase):
         self.patch.start()
         self.addCleanup(self.patch.stop)
         self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def _transport(self, name, params):
+        return self.adapter._transport(name, params)
+
+    def test_new_read_paths(self):
+        self.assertEqual(self._transport("get_group_bans", {"group_id": "grp_a"})[0],
+                         "/groups/grp_a/bans")
+        self.assertEqual(self._transport("get_group_invites", {"group_id": "grp_a"})[0],
+                         "/groups/grp_a/invites")
+        self.assertEqual(self._transport("search_group_members",
+                                         {"group_id": "grp_a", "query": "rain"})[0],
+                         "/groups/grp_a/members/search")
+        self.assertEqual(self._transport("revoke_group_invite",
+                                         {"group_id": "grp_a", "user_id": "usr_b"})[0],
+                         "/groups/grp_a/invites/usr_b")
+
+    def test_validation_rejects_out_of_contract_input(self):
+        validate = self.adapter._validate
+        self.assertTrue(validate("get_group_bans", {"group_id": "grp_a"}))
+        self.assertTrue(validate("search_group_members", {"group_id": "grp_a", "query": "x"}))
+        # query 必填且长度受限；空串与超长都不合法。
+        self.assertFalse(validate("search_group_members", {"group_id": "grp_a"}))
+        self.assertFalse(validate("search_group_members", {"group_id": "grp_a", "query": ""}))
+        self.assertFalse(validate("search_group_members", {"group_id": "grp_a", "query": "x" * 101}))
+        self.assertFalse(validate("revoke_group_invite", {"group_id": "grp_a", "user_id": "not_a_user"}))
+        # 未声明的参数不能被顺带塞进请求。
+        self.assertFalse(validate("get_group_bans", {"group_id": "grp_a", "sort": "joinedAt:asc"}))
+
+    def test_search_response_wrapper_is_unwrapped(self):
+        """community 规范里 searchGroupMembers 返回 {results,total}，不是裸数组。"""
+        wrapped = httpx.Response(200, json={
+            "results": [{"id": "gmem_1", "groupId": "grp_a", "userId": "usr_b"}],
+            "total": 1,
+        })
+        parsed = self.adapter._parse("search_group_members", [models.GroupMember], wrapped)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0].userId, "usr_b")
+        for broken in ({"results": [], "total": "1"}, {"results": {}, "total": 0}, []):
+            with self.subTest(broken=broken):
+                with self.assertRaises(self.adapter.ProtocolError):
+                    self.adapter._parse("search_group_members", [models.GroupMember],
+                                        httpx.Response(200, json=broken))
 
     def test_absent_instance_is_null_not_protocol_error(self):
         """规范：无效 instanceId 返回 HTTP200 + null，属于“没有这个实例”。"""

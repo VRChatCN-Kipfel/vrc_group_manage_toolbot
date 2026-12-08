@@ -36,7 +36,8 @@ def page_view(items, page, size, *, local=False, contains="", scope="远端当�
             unique.append(item)
     current = unique[(page-1)*size:page*size] if local else unique
     shown = [item for item in current if not contains or contains.casefold() in (
-        str(getattr(item, "userId", "")) + " " + str(getattr(item, "worldName", "")) + " " + str(getattr(item, "worldId", ""))).casefold()]
+        str(getattr(item, "userId", "")) + " " + str(getattr(item, "worldName", "")) + " "
+        + str(getattr(item, "worldId", "")) + " " + str(getattr(item, "display_name", ""))).casefold()]
     next_page = page*size < len(unique) if local else fetched == size
     reason = "duplicate_ids_partial" if len(unique) != fetched else ("snapshot_response" if local else "possible_next_page" if next_page else "current_traversal_end")
     return PageView(tuple(shown), page, fetched, len(shown), next_page,
@@ -220,9 +221,19 @@ class GroupMember(BaseModel):
     roleIds: List[str] = []
     isRepresenting: bool = False
     joinedAt: Optional[str] = None
+    # 封禁名单/邀请列表/入群申请都复用本模型；状态决定该条属于哪一份名单。
+    membershipStatus: Optional[str] = None  # banned/invited/member/requested/userblocked/inactive
+    user: Optional[dict] = None
 
     class Config:
         extra = "allow"
+
+    @property
+    def display_name(self) -> Optional[str]:
+        """群成员列表接口才带 user.displayName；单查用户时不保证有。"""
+        user = self.user if isinstance(self.user, dict) else None
+        name = user.get("displayName") if user else None
+        return name if isinstance(name, str) and name else None
 
 
 class GroupRole(BaseModel):

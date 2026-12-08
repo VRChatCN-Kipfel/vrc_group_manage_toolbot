@@ -93,8 +93,17 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
                     if inst.location and ":" in inst.location:
                         inst_ok, detail, _ = await checked_query(client.get_instance, inst.location)
                         if inst_ok and detail:
-                            cap = f"/{detail.capacity}" if detail.capacity else ""
-                            msg += f"   群内 {inst.userCount} 人 · 在线 {detail.userCount}{cap} 人\n"
+                            msg += (f"   群内 {inst.userCount} 人 · 在线 {detail.userCount}"
+                                    f"/{detail.capacity or '?'} 人 · {detail.access_state}\n")
+                            extra = []
+                            link = detail.instance_link
+                            if link:
+                                extra.append("链接 " + link)
+                            notes = detail.access_notes
+                            if notes:
+                                extra.append("限制 " + " / ".join(notes))
+                            if extra:
+                                msg += "   " + " · ".join(extra) + "\n"
                         else:
                             msg += f"   群内 {inst.userCount} 人\n"
                     else:

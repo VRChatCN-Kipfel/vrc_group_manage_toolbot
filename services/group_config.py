@@ -16,6 +16,7 @@ COMMAND_DEFAULTS = {
         "whereis": False, "instances": True, "whois": False,
         "bind": False, "confirm": False, "unbind": False, "bindinfo": True,
         "gmembers": False, "ginvite": False, "gkick": False, "gban": False,
+        "gbans": False, "ginvites": False, "gsearch": False, "guninvite": False,
         "gunban": False, "grole": True, "grequests": True, "gaccept": True,
         "greject": True, "gannounce": False, "gdelannounce": False, "gaudit": False,
         "welcome": True, "welcome_set": True,
