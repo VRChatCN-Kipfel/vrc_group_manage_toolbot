@@ -8,7 +8,7 @@
 
 | 模块 | 命令数 | 说明 |
 |------|--------|------|
-| 查询 | 2 | 用户位置、群实例 |
+| 查询 | 4 | 用户位置、群实例、开房、关房 |
 | 群管理 | 21 | 成员/名单/搜索/角色/公告/群帖/审核/封禁/房内公告管理 |
 | 用户绑定 | 5 | QQ↔VRChat 账号绑定与查询 |
 | 群组绑定 | 1 | QQ 群与 VRChat 群组绑定管理 |
@@ -167,11 +167,15 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
 | `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset；每条附带实例短链、准入状态与限制标签 |
+| `#gcreate [目标] <世界ID> [access=members\|plus\|public] [region=us\|use\|eu\|jp] [18+] [queue] [role=grol_x] [name=房名]` | 群聊可省略目标 | 创建群实例；成功后自动取短链，并给出配套的 `#iannounce` 用法 |
+| `#gclose [目标] <worldId:instanceId> [hard] [at=<ISO时间>]` | 实例标识取自 `#instances` 的 location | 关闭实例；`hard` 立即踢人，`at=` 只设定关闭时间，两者互斥 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
 > `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
 >
 > 实例短链优先用 `shortName`，为空时回退到必有的 `secureName`。准入状态（可进/排队/已满/未知）只依据接口返回的 `hasCapacityForYou`、`queueEnabled`+`queueSize`、`full` 判断，**没有信号时报告“未知”，不猜成可进**。限制标签（18+/限模型等级/已排定关闭/已关闭）只描述限制，不表达是否进得去；`minimumAvatarPerformance` 为 `None` 表示不限制，不产出标签。`roleRestricted` 在社区规范中没有语义定义、且会缺失或为 null，**当前不展示**。
+
+> **`#gcreate` 的两条硬约束**：`type` 固定为 `group`、`ownerId` 必须是群 ID，这两项都不来自用户输入，避免建出非群实例。`role=grol_x` 白名单**只在 `access=members` 下生效**（规范原文如此），对 `plus`/`public` 传入会被拒绝而不是静默忽略。建实例需要 bot 具备对应的 `group-instance-*-create` 权限，缺失时服务端返回 403，命令按“未执行”明确反馈，不记为结果未知。
 
 ### 用户绑定
 

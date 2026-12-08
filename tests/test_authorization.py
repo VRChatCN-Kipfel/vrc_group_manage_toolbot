@@ -712,6 +712,8 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         class Matcher:
             def handle(self):
                 return lambda f: f
+            def got(self, *a, **k):
+                return lambda f: f
             send = AsyncMock()
             finish = AsyncMock()
         matcher = Matcher()
@@ -723,6 +725,9 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
             setattr(adapter, name, object)
         params = ModuleType("nonebot.params")
         params.CommandArg = lambda: None
+        params.ArgPlainText = lambda *a, **k: None
+        typing_mod = ModuleType("nonebot.typing")
+        typing_mod.T_State = dict
         utils = ModuleType("utils")
         utils.__path__ = []
         vrc_package = ModuleType("utils.VRC")
@@ -733,16 +738,19 @@ class CookieSessionTests(unittest.IsolatedAsyncioTestCase):
         utils.check_vrc_auth_restored = AsyncMock()
         services = ModuleType("services"); services.__path__ = []
         guard = ModuleType("services.vrc_adapter"); guard.call_vrc = AsyncMock()
+        guard.prepare_confirmation = lambda *a, **k: None
         messages = ModuleType("services.message_utils")
         messages.authorize_bounded = AsyncMock(return_value=(True, ""))
         messages.format_error = lambda x: x
+        messages.format_success = lambda x: x
         messages.send_long_message = AsyncMock()
         messages.ProtectedMatcher = lambda matcher, *a, **k: matcher
         authorization = ModuleType("services.authorization")
         authorization.authorize = AsyncMock(side_effect=[(True, ""), (False, "revoked"), (True, ""), (False, "revoked")])
         authorization.resolve_target = lambda *a: None
         with patch.dict(sys.modules, _pkg_ctx.alias({"nonebot": nb, "nonebot.adapters.onebot.v11": adapter,
-                        "nonebot.params": params, "utils": utils, "utils.VRC": vrc_package,
+                        "nonebot.params": params, "nonebot.typing": typing_mod,
+                        "utils": utils, "utils.VRC": vrc_package,
                         "utils.VRC.vrc_models": sys.modules["offline_vrc.vrc_models"], "services": services,
                         "services.vrc_adapter": guard, "services.message_utils": messages,
                         "services.authorization": authorization})):

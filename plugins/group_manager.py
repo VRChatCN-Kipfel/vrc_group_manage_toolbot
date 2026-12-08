@@ -5,11 +5,12 @@
 
 from nonebot import on_command, logger
 from nonebot.adapters.onebot.v11 import MessageEvent, GroupMessageEvent, PrivateMessageEvent, Bot, Message
-from nonebot.params import CommandArg
+from nonebot.params import CommandArg, ArgPlainText
+from nonebot.typing import T_State
 
 from ..utils import get_vrc_client, check_vrc_auth_restored
-from ..services.vrc_adapter import call_vrc
-from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_error, send_long_message
+from ..services.vrc_adapter import call_vrc, prepare_confirmation
+from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_error, format_success, send_long_message
 from ..services.authorization import authorize
 
 
@@ -119,6 +120,212 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
         msg = "❌ 查询失败：VRChat 返回的数据不符合预期"
 
     await send_long_message(group_instances, msg)
+
+
+# ── gcreate（创建群实例） ──
+
+gcreate_cmd = on_command("gcreate", priority=5, block=True)
+
+_REGION_LABELS = {"us": "美西", "use": "美东", "eu": "欧洲", "jp": "日本"}
+
+
+@gcreate_cmd.handle()
+async def handle_gcreate_pre(bot: Bot, event: MessageEvent, state: T_State,
+                             args: Message = CommandArg()):
+    gcreate_cmd = ProtectedMatcher(globals()["gcreate_cmd"], bot, event, "gcreate")
+    from ..services.group_target import split_target
+    text = args.extract_plain_text().strip()
+    try:
+        target_text, remaining = split_target(text)
+        group_id = await canonical_target(bot, event, target_text)
+    except (ValueError, PermissionError) as error:
+        await gcreate_cmd.finish(str(error))
+        return
+    if not group_id:
+        await gcreate_cmd.finish(
+            "用法: #gcreate [群目标] <世界ID> [access=members|plus|public] "
+            "[region=us|use|eu|jp] [18+] [queue] [role=grol_x] [name=房名]\n"
+            "私聊必须给出目标；群聊可省略，使用该群绑定的默认目标。"
+        )
+    tokens = remaining.split()
+    if not tokens:
+        await gcreate_cmd.finish("请提供世界 ID（wrld_ 开头）")
+    world_id = tokens[0]
+    if not world_id.startswith("wrld_"):
+        await gcreate_cmd.finish(format_error("世界 ID 格式无效", "应以 wrld_ 开头"))
+    access, region, age_gate, queue, role_ids, display_name = "members", "us", None, None, [], None
+    for token in tokens[1:]:
+        if token.startswith("access="):
+            access = token[7:]
+        elif token.startswith("region="):
+            region = token[7:]
+        elif token == "18+":
+            age_gate = True
+        elif token == "queue":
+            queue = True
+        elif token.startswith("role=") and token[5:]:
+            role_ids.append(token[5:])
+        elif token.startswith("name=") and token[5:]:
+            display_name = token[5:]
+        else:
+            await gcreate_cmd.finish(format_error(
+                f"无法识别的参数：{token}",
+                "支持 access= region= 18+ queue role= name="))
+    if access not in {"members", "plus", "public"}:
+        await gcreate_cmd.finish(format_error("access 只能是 members、plus 或 public"))
+    if region not in _REGION_LABELS:
+        await gcreate_cmd.finish(format_error("region 只能是 us、use、eu 或 jp"))
+    if role_ids and access != "members":
+        # 规范：roleIds 只在 groupAccessType 为 members 时生效。
+        await gcreate_cmd.finish(format_error(
+            "role 限定仅对 access=members 生效",
+            "plus 与 public 不接受角色白名单"))
+    allowed, error_msg = await authorize_bounded(bot, event, "gcreate", target_group_id=group_id)
+    if not allowed:
+        await gcreate_cmd.finish(error_msg)
+    state.update(group_id=group_id, world_id=world_id, access=access, region=region,
+                 age_gate=age_gate, queue=queue, role_ids=role_ids, display_name=display_name)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "gcreate", group_id, "create_instance",
+        group_id, world_id, access, region, role_ids, age_gate, queue, display_name, None)
+    detail = [f"将为群 {group_id} 创建实例",
+              f"世界：{world_id}",
+              f"可见性：{access}（{'群成员/群+' if access != 'public' else '公开'}）",
+              f"区域：{_REGION_LABELS[region]}"]
+    if role_ids:
+        detail.append("限角色：" + ", ".join(role_ids))
+    if age_gate:
+        detail.append("18+ 门禁")
+    if queue:
+        detail.append("启用排队")
+    if display_name:
+        detail.append(f"房名：{display_name}")
+    await gcreate_cmd.send("\n".join(detail))
+
+
+@gcreate_cmd.got("confirm",
+                 prompt="⚠️ 将真实创建并占用一个实例名额。回复 'yes' 确认，其他任意键取消")
+async def handle_gcreate_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                 confirm: str = ArgPlainText()):
+    gcreate_cmd = ProtectedMatcher(globals()["gcreate_cmd"], bot, event, "gcreate")
+    gcreate_cmd.target = state["group_id"]
+    if confirm.strip().lower() != "yes":
+        await gcreate_cmd.finish("操作已取消")
+    allowed, error_msg = await authorize(bot, event, "gcreate", expected_group_id=state["group_id"])
+    if not allowed:
+        await gcreate_cmd.finish(error_msg)
+    err = await check_vrc_auth_restored(get_vrc_client())
+    if err:
+        await gcreate_cmd.finish(err)
+        return
+    success, instance, error = await call_vrc(
+        bot, event, "gcreate", state["group_id"], "create_instance",
+        state["group_id"], state["world_id"], state["access"], state["region"],
+        state["role_ids"], state["age_gate"], state["queue"], state["display_name"], None,
+        _confirmation=state.get("confirmation_proof"))
+    if not success or not instance:
+        await gcreate_cmd.finish(format_error(
+            error or "创建实例失败",
+            "常见原因：bot 缺少 group-instance-*-create 权限，或该群未开放建实例"))
+        return
+    # 建好后立刻取短链，方便直接发到群里。
+    world_id = instance.worldId or state["world_id"]
+    instance_id = instance.id
+    link = instance.instance_link
+    if not link and world_id and instance_id:
+        sn_ok, short, _ = await call_vrc(
+            bot, event, "gcreate", state["group_id"], "get_instance_short_name",
+            world_id, instance_id)
+        if sn_ok and short:
+            link = short.link
+    lines = [format_success("实例已创建"),
+             f"世界：{instance.worldName or world_id}",
+             f"位置：{world_id}:{instance_id}"]
+    if link:
+        lines.append(f"链接：{link}")
+    lines.append("房内公告：#iannounce " + f"{world_id}:{instance_id} <标题>")
+    await gcreate_cmd.finish("\n".join(lines))
+
+
+# ── gclose（关闭群实例） ──
+
+gclose_cmd = on_command("gclose", priority=5, block=True)
+
+
+@gclose_cmd.handle()
+async def handle_gclose_pre(bot: Bot, event: MessageEvent, state: T_State,
+                            args: Message = CommandArg()):
+    gclose_cmd = ProtectedMatcher(globals()["gclose_cmd"], bot, event, "gclose")
+    from ..services.group_target import split_target
+    text = args.extract_plain_text().strip()
+    try:
+        target_text, remaining = split_target(text)
+        group_id = await canonical_target(bot, event, target_text)
+    except (ValueError, PermissionError) as error:
+        await gclose_cmd.finish(str(error))
+        return
+    if not group_id:
+        await gclose_cmd.finish("用法: #gclose [群目标] <worldId:instanceId> [hard] [at=<ISO时间>]")
+    tokens = remaining.split()
+    if not tokens:
+        await gclose_cmd.finish("请提供实例标识（取自 #instances 输出的 location）")
+    location = tokens[0]
+    if ":" not in location:
+        await gclose_cmd.finish(format_error("实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+    world_id, instance_id = location.split(":", 1)
+    if not world_id.startswith("wrld_") or not instance_id:
+        await gclose_cmd.finish(format_error("实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+    hard_close, closed_at = None, None
+    for token in tokens[1:]:
+        if token == "hard":
+            hard_close = True
+        elif token.startswith("at=") and token[3:]:
+            closed_at = token[3:]
+        else:
+            await gclose_cmd.finish(format_error(f"无法识别的参数：{token}", "支持 hard 与 at=<ISO时间>"))
+    if hard_close and closed_at:
+        await gclose_cmd.finish(format_error("hard 与 at= 不能同时使用",
+                                             "hard 立即踢人关闭，at= 只设定关闭时间"))
+    allowed, error_msg = await authorize_bounded(bot, event, "gclose", target_group_id=group_id)
+    if not allowed:
+        await gclose_cmd.finish(error_msg)
+    state.update(group_id=group_id, world_id=world_id, instance_id=instance_id,
+                 hard_close=hard_close, closed_at=closed_at)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "gclose", group_id, "close_instance",
+        world_id, instance_id, hard_close, closed_at)
+    mode = "立即关闭并踢出在场用户" if hard_close else (
+        f"设定于 {closed_at} 关闭" if closed_at else "立即关闭，不再允许加入")
+    await gclose_cmd.send(f"目标 VRChat 群：{group_id}\n实例：{location}\n方式：{mode}")
+
+
+@gclose_cmd.got("confirm",
+                prompt="⚠️ 关闭后该实例不再接受加入。回复 'yes' 确认，其他任意键取消")
+async def handle_gclose_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                confirm: str = ArgPlainText()):
+    gclose_cmd = ProtectedMatcher(globals()["gclose_cmd"], bot, event, "gclose")
+    gclose_cmd.target = state["group_id"]
+    if confirm.strip().lower() != "yes":
+        await gclose_cmd.finish("操作已取消")
+    allowed, error_msg = await authorize(bot, event, "gclose", expected_group_id=state["group_id"])
+    if not allowed:
+        await gclose_cmd.finish(error_msg)
+    err = await check_vrc_auth_restored(get_vrc_client())
+    if err:
+        await gclose_cmd.finish(err)
+        return
+    success, instance, error = await call_vrc(
+        bot, event, "gclose", state["group_id"], "close_instance",
+        state["world_id"], state["instance_id"],
+        state["hard_close"], state["closed_at"],
+        _confirmation=state.get("confirmation_proof"))
+    if success:
+        await gclose_cmd.finish(format_success(
+            f"实例已关闭：{state['world_id']}:{state['instance_id']}"))
+    else:
+        await gclose_cmd.finish(format_error(
+            error or "关闭实例失败",
+            "需要 group-instance-manage 权限，或实例不属于本群"))
 
 
 @user_location.handle()

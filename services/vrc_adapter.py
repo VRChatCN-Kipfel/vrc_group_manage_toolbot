@@ -46,6 +46,8 @@ WRITES = {
     "create_group_post": ("gpost", GroupPost),
     "update_group_post": ("gpost_edit", GroupPost),
     "delete_group_post": ("gpost_del", "success"),
+    "create_instance": ("gcreate", Instance),
+    "close_instance": ("gclose", Instance),
 }
 _core = None
 
@@ -98,6 +100,23 @@ def _transport(name, p):
         return group + "/posts/" + quote(p["post_id"], safe=""), {"json": body}
     if name == "delete_group_post":
         return group + "/posts/" + quote(p["post_id"], safe=""), {}
+    if name == "create_instance":
+        # 群实例：type 固定 group，ownerId 必须是 groupId。
+        body = {"worldId": p["world_id"], "type": "group", "ownerId": p["group_id"],
+                "region": p["region"], "groupAccessType": p["group_access_type"]}
+        if p.get("role_ids"): body["roleIds"] = list(p["role_ids"])
+        if p.get("age_gate") is not None: body["ageGate"] = p["age_gate"]
+        if p.get("queue_enabled") is not None: body["queueEnabled"] = p["queue_enabled"]
+        if p.get("display_name") is not None: body["displayName"] = p["display_name"]
+        if p.get("closed_at") is not None: body["closedAt"] = p["closed_at"]
+        return "/instances", {"json": body}
+    if name == "close_instance":
+        inst = "/instances/" + quote(p["world_id"], safe="") + ":" + quote(p["instance_id"], safe=":~()=-")
+        params = {}
+        # None 与“未提供”等价：hardClose=false 和省略不是一回事，不能混写。
+        if p.get("hard_close") is not None: params["hardClose"] = p["hard_close"]
+        if p.get("closed_at") is not None: params["closedAt"] = p["closed_at"]
+        return inst, ({"params": params} if params else {})
     raise ValueError("unsupported operation")
 
 
@@ -125,13 +144,18 @@ PARAMS = {
     "create_group_post": ("group_id", "title", "text", "visibility", "notify", "role_ids"),
     "update_group_post": ("group_id", "post_id", "title", "text", "visibility", "notify", "role_ids"),
     "delete_group_post": ("group_id", "post_id"),
+    "create_instance": ("group_id", "world_id", "group_access_type", "region",
+                        "role_ids", "age_gate", "queue_enabled", "display_name", "closed_at"),
+    "close_instance": ("world_id", "instance_id", "hard_close", "closed_at"),
 }
 
 
 def _validate(name, p):
     if set(p) - set(PARAMS[name]): return False
     required = set(PARAMS[name]) - {
-        "n", "offset", "target_qq_group_id", "sort", "roleId", "blocked", "public_only", "role_ids",
+        "n", "offset", "target_qq_group_id", "sort", "roleId", "blocked", "public_only",
+        "role_ids", "age_gate", "queue_enabled", "display_name", "closed_at",
+        "hard_close",
     }
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
@@ -152,6 +176,25 @@ def _validate(name, p):
                 or any(not _id(x, "grol_") for x in p["role_ids"])): return False
     if "post_id" in p and not _id(p["post_id"], "not_"): return False
     if "public_only" in p and type(p["public_only"]) is not bool: return False
+    if name == "create_instance":
+        # 只开群实例：type 由传输层固定为 group，这里校验群内可见性与区域。
+        if p["group_access_type"] not in {"members", "plus", "public"}: return False
+        if p["region"] not in {"us", "use", "eu", "jp"}: return False
+        if not _id(p.get("world_id"), "wrld_"): return False
+        if "role_ids" in p and (not isinstance(p["role_ids"], list) or len(p["role_ids"]) > 100
+                or any(not _id(x, "grol_") for x in p["role_ids"])): return False
+        for key in ("age_gate", "queue_enabled"):
+            if key in p and type(p[key]) is not bool: return False
+        # roleIds 只在 members 语义下有意义（规范原文 groupAccessType is "member"）。
+        if p.get("role_ids") and p["group_access_type"] != "members": return False
+        if "display_name" in p and (not isinstance(p["display_name"], str)
+                or not 1 <= len(p["display_name"]) <= 256): return False
+        if "closed_at" in p and (not isinstance(p["closed_at"], str) or not p["closed_at"]): return False
+    if name == "close_instance":
+        if not _id(p.get("world_id"), "wrld_"): return False
+        if not isinstance(p.get("instance_id"), str) or not re.fullmatch(r"[A-Za-z0-9~_()=-]{1,512}", p["instance_id"]): return False
+        if "hard_close" in p and type(p["hard_close"]) is not bool: return False
+        if "closed_at" in p and (not isinstance(p["closed_at"], str) or not p["closed_at"]): return False
     for key in ("group_id", "user_id"):
         if key in p and not _id(p[key], "grp_" if key == "group_id" else "usr_"): return False
     if name == "get_instance" and (not isinstance(p.get("instance_id"), str)
@@ -253,14 +296,20 @@ def build_core(client, authorization=authorize):
                "unban_user_from_group": "DELETE", "respond_join_request": "PUT", "reject_join_request": "PUT",
                "create_group_announcement": "POST", "delete_group_announcement": "DELETE",
                "create_instance_announcement": "POST",
-               "create_group_post": "POST", "update_group_post": "PUT", "delete_group_post": "DELETE"}
+               "create_group_post": "POST", "update_group_post": "PUT", "delete_group_post": "DELETE",
+               "create_instance": "POST", "close_instance": "DELETE"}
     for name, (action, model) in WRITES.items():
+        # 可判定的“未执行”：服务端在查资源前就拒绝，请求不会产生副作用。
+        # 房内公告 403 是未在房内/非群实例；开房 403/400 是缺 group-instance-*
+        # 权限或参数被拒。其余写操作保持默认，不随顺放宽。
+        rejected = {
+            "create_instance_announcement": (403,),
+            "create_instance": (400, 403),
+        }.get(name, ())
         core.register_operation(OperationSpec(action.lower() + "__" + name, action, methods[name],
             lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
             lambda r, n=name, m=model: _parse(n, m, r), kind="WRITE",
-            # 房内公告为 403 显式拒绝：未在房内或非群实例时服务端不会执行，
-            # 属于可判定的未执行，不应笼统记为 outcome_unknown。
-            rejected_statuses=(403,) if name == "create_instance_announcement" else (),
+            rejected_statuses=rejected,
             confirmation_required=action in {"gkick", "gban"}))
     for spec in role_specs.values():
         core.register_operation(spec)

@@ -21,6 +21,7 @@ COMMAND_DEFAULTS = {
         "greject": True, "gannounce": False, "gdelannounce": False, "gaudit": False,
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,
+        "gcreate": False, "gclose": False,
         "welcome": True, "welcome_set": True,
     }.items()
 }

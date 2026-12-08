@@ -337,5 +337,86 @@ class GroupPostContractTests(unittest.TestCase):
                                         httpx.Response(200, json=broken))
 
 
+class InstanceManagementContractTests(unittest.TestCase):
+    """开房与关房：群实例 ownerId 必须是 groupId，roleIds 仅 members 语义生效。"""
+
+    def setUp(self):
+        authorization = ModuleType(f"{_pkg_ctx.PKG}.services.authorization")
+        async def authorize(*args, **kwargs):
+            raise AssertionError("contract tests must not authorize")
+        authorization.authorize = authorize
+        utils = ModuleType(f"{_pkg_ctx.PKG}.utils")
+        utils.get_vrc_client = lambda: None
+        self.patch = patch.dict(sys.modules, {
+            f"{_pkg_ctx.PKG}.services.authorization": authorization,
+            f"{_pkg_ctx.PKG}.utils": utils,
+        })
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def test_create_body_pins_group_type_and_owner(self):
+        path, kwargs = self.adapter._transport("create_instance", {
+            "group_id": "grp_a", "world_id": "wrld_w", "group_access_type": "members",
+            "region": "jp", "role_ids": ["grol_r"], "age_gate": True,
+            "queue_enabled": True, "display_name": "Chill", "closed_at": None,
+        })
+        self.assertEqual(path, "/instances")
+        body = kwargs["json"]
+        # type 与 ownerId 不来自调用方输入，不能被改成别的实例类型。
+        self.assertEqual(body["type"], "group")
+        self.assertEqual(body["ownerId"], "grp_a")
+        self.assertEqual(body["groupAccessType"], "members")
+        self.assertEqual(body["roleIds"], ["grol_r"])
+        self.assertEqual(body["ageGate"], True)
+
+    def test_close_instance_transport(self):
+        path, kwargs = self.adapter._transport("close_instance", {
+            "world_id": "wrld_a", "instance_id": "12345~region(jp)",
+            "hard_close": True, "closed_at": None})
+        self.assertEqual(path, "/instances/wrld_a:12345~region(jp)")
+        self.assertEqual(kwargs["params"], {"hardClose": True})
+        # 都不给时不带空 params，语义是“立即关闭”。
+        _, bare = self.adapter._transport("close_instance", {
+            "world_id": "wrld_a", "instance_id": "12345", "hard_close": None, "closed_at": None})
+        self.assertEqual(bare, {})
+
+    def test_validation_rejects_mismatched_role_scope(self):
+        validate = self.adapter._validate
+        good = {"group_id": "grp_a", "world_id": "wrld_w", "group_access_type": "members",
+                "region": "jp", "role_ids": []}
+        self.assertTrue(validate("create_instance", good))
+        # 规范：roleIds 只在 groupAccessType 为 members 时生效。
+        self.assertFalse(validate("create_instance", {
+            **good, "group_access_type": "plus", "role_ids": ["grol_r"]}))
+        self.assertFalse(validate("create_instance", {**good, "group_access_type": "friends"}))
+        self.assertFalse(validate("create_instance", {**good, "region": "kr"}))
+        self.assertFalse(validate("create_instance", {**good, "world_id": "not_world"}))
+        # 关房：hard 与 at 语义互斥由插件层拦，这里只保证类型正确。
+        self.assertFalse(validate("close_instance", {
+            "world_id": "wrld_a", "instance_id": "12345", "hard_close": "yes"}))
+        self.assertFalse(validate("close_instance", {
+            "world_id": "wrld_a", "instance_id": "wrld_a:12345"}))
+
+    def test_create_rejections_are_known_not_unknown(self):
+        """缺建实例权限时服务端不创建，403/400 必须可判定为未执行。"""
+        captured = {}
+        class FakeCore:
+            clock = staticmethod(lambda: 0.0)
+            limits = type("L", (), {"max_deadline": 1})()
+            def __init__(self, *a, **k): pass
+            def register_operation(self, spec): captured[spec.key] = spec
+            def freeze_registry(self): pass
+        original = self.adapter.VRCCore
+        self.adapter.VRCCore = FakeCore
+        try:
+            self.adapter.build_core(type("C", (), {"auth": None})(), lambda *a, **k: None)
+        finally:
+            self.adapter.VRCCore = original
+        self.assertEqual(captured["gcreate__create_instance"].rejected_statuses, (400, 403))
+        # 关房没有同样依据，保持默认，不随顺放宽。
+        self.assertEqual(captured["gclose__close_instance"].rejected_statuses, ())
+
+
 if __name__ == "__main__":
     unittest.main()

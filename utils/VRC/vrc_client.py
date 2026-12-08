@@ -213,6 +213,39 @@ class VRCClient:
             "DELETE", f"/groups/{group_id}/posts/{post_id}",
         )
 
+    async def create_instance(self, group_id: str, world_id: str, group_access_type: str,
+                              region: str, *, role_ids=None, age_gate=None,
+                              queue_enabled=None, display_name=None,
+                              closed_at=None) -> "Instance":
+        # 群实例：type 固定 group，ownerId 即 groupId。
+        body = {"worldId": world_id, "type": "group", "ownerId": group_id,
+                "region": region, "groupAccessType": group_access_type}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if age_gate is not None:
+            body["ageGate"] = age_gate
+        if queue_enabled is not None:
+            body["queueEnabled"] = queue_enabled
+        if display_name is not None:
+            body["displayName"] = display_name
+        if closed_at is not None:
+            body["closedAt"] = closed_at
+        response = await self._request("POST", "/instances", json=body)
+        return Instance(**response)
+
+    async def close_instance(self, world_id: str, instance_id: str, *,
+                             hard_close=None, closed_at=None) -> "Instance":
+        # 不带 closedAt 为立即关闭；带则只设定关闭时间。
+        params = {}
+        if hard_close is not None:
+            params["hardClose"] = hard_close
+        if closed_at is not None:
+            params["closedAt"] = closed_at
+        response = await self._request(
+            "DELETE", f"/instances/{world_id}:{instance_id}",
+            **({"params": params} if params else {}))
+        return Instance(**response)
+
     async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:
         try:
             response = await self._request(

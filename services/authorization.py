@@ -57,6 +57,8 @@ ACTIONS = {
     "gpost": Action("vrc.group.posts.create", "发布群帖", bound_group=True, category="admin"),
     "gpost_edit": Action("vrc.group.posts.update", "编辑群帖", bound_group=True, category="admin"),
     "gpost_del": Action("vrc.group.posts.delete", "删除群帖", bound_group=True, category="admin"),
+    "gcreate": Action("vrc.instances.create", "创建群实例", bound_group=True, category="admin"),
+    "gclose": Action("vrc.instances.close", "关闭群实例", bound_group=True, category="admin"),
     "gaudit": Action("vrc.group.audit.read", "查询群审计", bound_group=True, category="admin"),
     "bindgroup_read": Action("vrc.group.binding.read", "查询群绑定", "both"),
     "bindgroup_manage": Action("vrc.group.binding.manage", "修改群绑定", "both"),
