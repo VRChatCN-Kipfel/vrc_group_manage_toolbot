@@ -24,10 +24,33 @@ from nonebot_plugin_htmlkit import (
 )
 
 # 定义资源路径
+# assets/ 是随包分发的只读模板，固定读包内。
 ASSETS_DIR = Path(__file__).parent.parent / "assets"
 TEMPLATES_DIR = ASSETS_DIR / "templates"
 CSS_DIR = ASSETS_DIR / "css"
-CONFIG_DIR = Path(__file__).parent.parent / "config" / "pic"
+
+# 主题配置属于用户可改内容：优先读 localstore 用户目录，缺失回退包内模板。
+_TEMPLATE_PIC_DIR = Path(__file__).parent.parent / "config" / "pic"
+
+
+def _user_pic_dir() -> Optional[Path]:
+    """返回用户主题配置目录；不可用时返回 None。"""
+    try:
+        from nonebot_plugin_localstore import get_plugin_config_dir
+
+        return get_plugin_config_dir() / "pic"
+    except Exception:
+        return None
+
+
+def _theme_path(filename: str) -> Path:
+    """主题文件路径：用户目录优先，不存在则用包内模板。"""
+    user_dir = _user_pic_dir()
+    if user_dir is not None:
+        candidate = user_dir / filename
+        if candidate.exists():
+            return candidate
+    return _TEMPLATE_PIC_DIR / filename
 
 # 主题配置缓存
 _card_themes_cache: Optional[dict] = None
@@ -45,7 +68,7 @@ class HTMLRenderService:
         if _text_themes_cache is not None:
             return _text_themes_cache
         
-        theme_path = CONFIG_DIR / "text.theme.json"
+        theme_path = _theme_path("text.theme.json")
         try:
             async with aiofiles.open(theme_path, 'r', encoding='utf-8') as f:
                 content = await f.read()
@@ -63,7 +86,7 @@ class HTMLRenderService:
         if _markdown_themes_cache is not None:
             return _markdown_themes_cache
         
-        theme_path = CONFIG_DIR / "markdown.theme.json"
+        theme_path = _theme_path("markdown.theme.json")
         try:
             async with aiofiles.open(theme_path, 'r', encoding='utf-8') as f:
                 content = await f.read()
@@ -80,7 +103,7 @@ class HTMLRenderService:
         if _card_themes_cache is not None:
             return _card_themes_cache
         
-        theme_path = CONFIG_DIR / "card.theme.json"
+        theme_path = _theme_path("card.theme.json")
         try:
             async with aiofiles.open(theme_path, 'r', encoding='utf-8') as f:
                 content = await f.read()
