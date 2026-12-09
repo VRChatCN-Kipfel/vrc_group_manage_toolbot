@@ -83,7 +83,10 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("grol_other", self.members)
         writes = [x for x in self.sends if x[0] != "GET"]
         self.assertEqual(writes, [("PUT", "/groups/grp_test/members/usr_test/roles/grol_target", {}), ("DELETE", "/groups/grp_test/members/usr_test/roles/grol_target", {})])
-        self.assertTrue(all(group == 7 and action == "grole" and context == {"target_group_id": "grp_test", "expected_group_id": "grp_test"} for group, action, context in self.checks))
+        # 成员归属走 assign 节点，读取走 read 节点；两者不再共用同一个 action。
+        self.assertTrue(all(group == 7 and context == {"target_group_id": "grp_test", "expected_group_id": "grp_test"} for group, action, context in self.checks))
+        self.assertTrue({action for _, action, _ in self.checks} <= {"grole", "grole_read"},
+                        f"未预期的 action：{ {a for _, a, _ in self.checks} }")
 
     async def test_confirmation_drift_revocation_expiry_and_replay(self):
         plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
@@ -186,7 +189,11 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         import ast
         from unittest.mock import AsyncMock
         tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
-        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        # 异步 handler 之外，还依赖同步的分派辅助函数。
+        functions = [node for node in tree.body
+                     if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                     and node.name in {"handle_grole", "handle_grole_confirm",
+                                       "_action_for", "_parse_crud_args"}]
         for function in functions:
             function.decorator_list = []
             function.args.defaults = []
@@ -205,6 +212,10 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
               # 模块级常量不会随函数一起被 exec，需要手工带入。
               "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
                                          "new", "edit", "del"}),
+              "_SUBCOMMAND_ACTIONS": {
+                  "list": "grole_read", "show": "grole_read",
+                  "add": "grole", "remove": "grole", "set": "grole",
+                  "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage"},
               "RoleDefinitionService": roles.RoleDefinitionService,
               "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "actual-role-plugin", "exec"), ns)
@@ -230,7 +241,11 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         import ast
         from unittest.mock import AsyncMock
         tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
-        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        # 异步 handler 之外，还依赖同步的分派辅助函数。
+        functions = [node for node in tree.body
+                     if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                     and node.name in {"handle_grole", "handle_grole_confirm",
+                                       "_action_for", "_parse_crud_args"}]
         for function in functions:
             function.decorator_list = []; function.args.defaults = []
             for arg in function.args.args: arg.annotation = None
@@ -256,6 +271,10 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
                           # 模块级常量不随函数一起 exec，需要手工带入。
                           "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
                                                      "new", "edit", "del"}),
+                          "_SUBCOMMAND_ACTIONS": {
+                              "list": "grole_read", "show": "grole_read",
+                              "add": "grole", "remove": "grole", "set": "grole",
+                              "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage"},
                           "RoleDefinitionService": roles.RoleDefinitionService,
                           "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
                     exec(compile(ast.Module(body=functions, type_ignores=[]), "real-final-role-handler", "exec"), ns)

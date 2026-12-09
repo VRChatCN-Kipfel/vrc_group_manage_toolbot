@@ -14,6 +14,22 @@ grole_cmd = on_command("grole", priority=5, block=True)
 
 _SUBCOMMANDS = frozenset({"list", "show", "add", "remove", "set", "new", "edit", "del"})
 
+# 子命令 → 授权节点。三者语义不同：
+#   read   只看角色定义与归属
+#   assign 改成员的角色归属（add / remove）
+#   manage 改角色定义本身（new / edit / del）
+# set 是显式拒绝的保留分支，沿用 assign 以便给出明确答复。
+_SUBCOMMAND_ACTIONS = {
+    "list": "grole_read", "show": "grole_read",
+    "add": "grole", "remove": "grole", "set": "grole",
+    "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage",
+}
+
+
+def _action_for(kind):
+    """未知子命令回落 read：只读是最小权限，不能因拼错而越权。"""
+    return _SUBCOMMAND_ACTIONS.get(kind, "grole_read")
+
 
 @grole_cmd.handle()
 async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Message = CommandArg()):
@@ -29,12 +45,16 @@ async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Mess
             explicit, text = split_target(text)
         group = await resolve_group_target(bot, event, explicit)
         matcher.target = group
-        allowed, error = await authorize_bounded(bot, event, "grole", target_group_id=group, expected_group_id=group)
+        # 先确定子命令，才能知道该用哪个节点授权。
+        kind = text.split(maxsplit=1)[0].lower() if text.strip() else "list"
+        action = _action_for(kind)
+        matcher.action = action
+        allowed, error = await authorize_bounded(bot, event, action,
+                                                 target_group_id=group, expected_group_id=group)
         if not allowed:
             await matcher.finish(error)
             return
         parts = text.split(maxsplit=2)
-        kind = parts[0].lower() if parts else "list"
         if kind == "set":
             await matcher.finish("set 未提供：没有已查证的原子整表替换/CAS端点；请分别使用 add/remove，不能保证批量事务")
             return
@@ -77,6 +97,8 @@ async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Mess
                                                        description=desc)
             state["role_plan"] = plan
             state["role_crud"] = True
+            # 确认阶段必须沿用本次子命令的节点，不能回落成 grole。
+            state["role_action"] = action
             await matcher.send(plan.preview())
             return
         if kind not in {"add", "remove"} or len(parts) != 3:
@@ -88,6 +110,7 @@ async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Mess
                 "del <角色>")
         plan = await service.prepare(source, group, parts[1], parts[2], kind)
         state["role_plan"] = plan
+        state["role_action"] = action
         await matcher.send(plan.preview())
     except (ValueError, PermissionError) as error:
         await matcher.finish(str(error))
@@ -115,7 +138,10 @@ def _parse_crud_args(head, tail, name_only=False):
 @grole_cmd.got("confirm")
 async def handle_grole_confirm(bot: Bot, event: MessageEvent, state: T_State, confirm: str = ArgPlainText()):
     plan = state.get("role_plan")
-    matcher = ProtectedMatcher(globals()["grole_cmd"], bot, event, "grole", plan.request.canonical_target if plan else None)
+    # 确认阶段沿用同一个节点：apply 会再做一次新鲜授权，不能换成更宽的节点。
+    action = state.get("role_action", "grole")
+    matcher = ProtectedMatcher(globals()["grole_cmd"], bot, event, action,
+                               plan.request.canonical_target if plan else None)
     if not plan or confirm.strip().lower() != "yes":
         await matcher.finish("角色操作已取消")
         return
@@ -124,7 +150,7 @@ async def handle_grole_confirm(bot: Bot, event: MessageEvent, state: T_State, co
         # 成员归属与角色定义是两条路径，各自有自己的 apply 语义。
         service = RoleDefinitionService(core) if state.get("role_crud") else RoleService(core)
         result, message = await service.apply(core.source(bot, event), plan)
-        # Final delivery separately rechecks the same canonical grole permission.
+        # 最终发送前用同一节点复核，节点随子命令而非命令名固定。
         await matcher.finish(f"群：{plan.request.canonical_target}\n请求：{result.request_id}\n状态：{result.status}\n{message}")
     except (ValueError, PermissionError) as error:
         await matcher.finish(str(error))

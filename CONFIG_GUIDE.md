@@ -79,7 +79,9 @@
 | 查询 | vrc.instances.read、vrc.users.locate、vrc.users.binding.read |
 | 用户绑定 | vrc.binding.create / confirm / remove / force |
 | 群绑定 | vrc.group.binding.read / manage |
-| 群管理 | vrc.group.members.read、invite、kick、ban、unban、roles.assign |
+| 群管理 | vrc.group.members.read、invite、kick、ban、unban、roles.read / assign / manage |
+| 名单与帖子 | vrc.group.bans.read、invites.read / revoke、members.search、posts.read / create / update / delete、calendar.read |
+| 群实例 | vrc.instances.create / close、vrc.instance.announce |
 | 申请与公告 | vrc.group.requests.read / accept / reject、announcements.create / delete、audit.read |
 | 欢迎与配置 | vrc.welcome.read / manage、vrc.config.manage |
 
@@ -151,7 +153,7 @@ lookup冷热缓存、selector、instances canonical检查及bindgroup初次/GET�
 
 ## 单角色管理
 
-`#grole [目标] list`、`show <ID或精确名称>`、`add/remove <usr_用户> <角色ID或精确名称>`需原`vrc.group.roles.assign`节点。重复名称拒绝，名称不模糊匹配。add/remove先预览，30秒本地期限内yes只执行原来源、canonical、user、role、参数及generation绑定的计划；成员变化或会话换代需重新预览，最终消息再fresh授权。
+`#grole` 按子命令拆成三个节点：`list`/`show` 需 `vrc.group.roles.read`；`add`/`remove`（改成员归属）需 `vrc.group.roles.assign`；`new`/`edit`/`del`（改角色定义本身）需 `vrc.group.roles.manage`。能列角色不等于能给成员发角色，更不等于能删角色，因此不共用一个节点。重复名称拒绝，名称不模糊匹配。写操作先预览，30秒本地期限内yes只执行原来源、canonical、user、role、参数及generation绑定的计划；成员变化或会话换代需重新预览，最终消息再fresh授权。
 
 PUT/DELETE仅单角色路径，保留其他角色；读回用于观察，不能防止外部并发。未知写不自动重放/回滚，即使读回符合目标也不能证明本请求成功。`set`明确未提供，没有已核实原子整表替换/CAS或批量事务保障。真实角色权限/白名单与可赋角色政策仍需运营者决定并另行真实授权验收。
 

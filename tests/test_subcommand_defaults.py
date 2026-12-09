@@ -103,5 +103,56 @@ class DefaultSubcommandTests(unittest.TestCase):
         self.assertTrue({"new", "edit", "del"} <= allowed)
 
 
+class RolePermissionSplitTests(unittest.TestCase):
+    """角色命令按子命令拆成 read / assign / manage 三个节点。
+
+    只拆命令层是不够的：OperationSpec 的 action 决定 Core 在“执行前”和
+    “发送前”各查哪个节点。若仍写成 grole，拆分就是空转。
+    """
+
+    CRUD = {"create", "update", "delete"}
+    ASSIGN = {"add", "remove"}
+
+    def _action_map(self):
+        # 注意：映射函数在 services/ 下，不在 plugins/。
+        source = (ROOT / "services/group_roles.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.FunctionDef)
+                    and node.name == "_action_for_kind"):
+                return ast.get_source_segment(source, node)
+        return None
+
+    def test_operation_spec_actions_are_per_kind(self):
+        source = (ROOT / "services/group_roles.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        # role_operations 里不能再用字面量 "grole" 兜住所有 kind。
+        func = next(n for n in ast.walk(tree)
+                    if isinstance(n, ast.FunctionDef) and n.name == "role_operations")
+        body = ast.get_source_segment(source, func)
+        self.assertNotIn('OperationSpec(_KEYS[kind], "grole"', body)
+        self.assertIn("_action_for_kind(kind)", body)
+
+    def test_kind_to_node_mapping(self):
+        """读走 read、改归属走 assign、改定义走 manage，三者不能混。"""
+        segment = self._action_map()
+        self.assertIsNotNone(segment, "未找到 _action_for_kind")
+        self.assertIn('"grole_manage"', segment)
+        self.assertIn('"grole_read"', segment)
+        # assign 节点沿用既有 action 名 grole。
+        self.assertIn('"grole"', segment)
+
+    def test_nodes_registered_in_authorization(self):
+        source = (ROOT / "services/authorization.py").read_text(encoding="utf-8")
+        for key in ('"grole_read"', '"grole"', '"grole_manage"'):
+            with self.subTest(key=key):
+                self.assertIn(key, source)
+        # 三个节点对应的 vrc.* 名字也必须在。
+        for node in ("vrc.group.roles.read", "vrc.group.roles.assign",
+                     "vrc.group.roles.manage"):
+            with self.subTest(node=node):
+                self.assertIn(node, source)
+
+
 if __name__ == "__main__":
     unittest.main()

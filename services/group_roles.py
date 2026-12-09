@@ -156,11 +156,22 @@ def role_operations():
     """Internal reviewed fixed specs; registration must happen before Core freeze."""
     methods = {"add": "PUT", "remove": "DELETE", "create": "POST", "update": "PUT",
                "delete": "DELETE"}
-    return tuple(OperationSpec(_KEYS[kind], "grole", methods.get(kind, "GET"),
+    # 每个操作自带 action，Core 的两道授权（执行前、发送前）都用它。
+    # 全部写成 "grole" 会让命令层拆分形同虚设：真正执行时仍只查 assign 节点。
+    return tuple(OperationSpec(_KEYS[kind], _action_for_kind(kind), methods.get(kind, "GET"),
         lambda p, key=_KEYS[kind]: role_transport(key, p)[0],
         lambda p, k=kind: _validate(k, p), lambda r, k=kind: _parse(k, r),
         kind="WRITE" if kind in {"add", "remove"} | _CRUD else "READ",
         confirmation_required=kind in {"add", "remove"} | _CRUD) for kind in _KEYS)
+
+
+def _action_for_kind(kind):
+    """角色子操作 → 授权节点，与插件层 _SUBCOMMAND_ACTIONS 保持一致。"""
+    if kind in _CRUD:
+        return "grole_manage"
+    if kind in {"add", "remove"}:
+        return "grole"
+    return "grole_read"
 
 
 class RoleError(ValueError):

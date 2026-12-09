@@ -217,6 +217,8 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | `#grole [目标] new <名称> [perm=a,b] [desc=说明]` | `#grole new VIP perm=group-instance-plus-create` | 创建角色；不自动授予任何成员 |
 | `#grole [目标] edit <角色> [name=新名] [perm=a,b] [desc=说明]` | `#grole edit grol_x perm=group-audit-view` | 修改角色定义；`perm=` 是**整体替换**，不是增量 |
 | `#grole [目标] del <角色>` | `#grole del grol_x` | 删除角色定义；管理角色与默认角色会被拒绝 |
+
+> **`#grole` 的三个权限节点**：`list`/`show` 走 `vrc.group.roles.read`；`add`/`remove` 改**成员归属**，走 `vrc.group.roles.assign`；`new`/`edit`/`del` 改**角色定义本身**，走 `vrc.group.roles.manage`。三者分开是因为「能列角色」不代表「能给成员发角色」，更不代表「能删角色」。命令层和 `OperationSpec` 用的是同一套映射——后者决定 Core 在执行前与发送前各查哪个节点，只改命令层会让拆分空转。
 | `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |

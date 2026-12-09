@@ -47,6 +47,10 @@ ACTIONS = {
     "gban": Action("vrc.group.ban", "封禁群成员", bound_group=True, category="admin"),
     "gunban": Action("vrc.group.unban", "解封群成员", bound_group=True, category="admin"),
     "grole": Action("vrc.group.roles.assign", "分配群角色", bound_group=True, category="admin"),
+    # 角色命令按子命令拆成三个节点：只看、改成员归属、改角色定义本身。
+    # 能列角色不等于能给成员发角色，更不等于能删角色。
+    "grole_read": Action("vrc.group.roles.read", "查看群角色", bound_group=True, category="admin"),
+    "grole_manage": Action("vrc.group.roles.manage", "管理角色定义", bound_group=True, category="admin"),
     "grequests": Action("vrc.group.requests.read", "查询入群申请", bound_group=True, category="admin"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),

@@ -18,6 +18,8 @@ COMMAND_DEFAULTS = {
         "gmembers": False, "ginvite": False, "gkick": False, "gban": False,
         "gbans": False, "ginvites": False, "gsearch": False, "guninvite": False,
         "gunban": False, "grole": True, "grequests": True, "gaccept": True,
+        # 角色三个子权限的开关随 grole 一起：关掉 grole 即整族停用。
+        "grole_read": True, "grole_manage": True,
         "greject": True, "gannounce": False, "gannounce_read": True,
         "gdelannounce": False, "gaudit": False,
         "ians": False,
