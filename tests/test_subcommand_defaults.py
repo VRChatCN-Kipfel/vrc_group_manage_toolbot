@@ -179,6 +179,26 @@ class RolePermissionSplitTests(unittest.TestCase):
             with self.subTest(node=node):
                 self.assertIn(node, source)
 
+    def test_no_duplicate_role_read_registration(self):
+        """角色读取只能有一条注册路径。
+
+        vrc_adapter 里曾另有一条 get_group_roles，与 group_roles 的
+        grole__roles_list 路由相同，但 action 是 assign——既重复又会绕过
+        read 节点。删掉后加此断言防回归。
+        """
+        adapter = (ROOT / "services/vrc_adapter.py").read_text(encoding="utf-8")
+        tree = ast.parse(adapter)
+        reads = next((n for n in ast.walk(tree)
+                      if isinstance(n, ast.Assign)
+                      and getattr(n.targets[0], "id", None) == "READS"), None)
+        self.assertIsNotNone(reads, "未找到 READS")
+        keys = set()
+        for node in ast.walk(reads.value):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                keys.add(node.value)
+        self.assertNotIn("get_group_roles", keys,
+                         "角色读取不应在 vrc_adapter 重复注册")
+
 
 if __name__ == "__main__":
     unittest.main()
