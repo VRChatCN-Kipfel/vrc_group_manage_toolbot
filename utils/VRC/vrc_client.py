@@ -16,7 +16,8 @@ from .cookie_store import CookieStore
 from .vrc_config import VRCConfig
 from .vrc_models import (
     User, Instance, Group, World,
-    GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry,
+    GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry, GroupPost,
+    GroupAnnouncement, CalendarEvent,
 )
 
 
@@ -138,6 +139,179 @@ class VRCClient:
             params={"n": n, "offset": offset, **({"sort": sort} if sort else {}), **({"roleId": roleId} if roleId else {})},
         )
         return [GroupMember(**item) for item in response]
+
+    async def get_group_bans(self, group_id: str, n: int = 60, offset: int = 0) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/bans", params={"n": n, "offset": offset},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def get_group_invites(self, group_id: str, n: int = 60, offset: int = 0) -> List[GroupMember]:
+        response = await self._request(
+            "GET", f"/groups/{group_id}/invites", params={"n": n, "offset": offset},
+        )
+        return [GroupMember(**item) for item in response]
+
+    async def search_group_members(self, group_id: str, query: str) -> List[GroupMember]:
+        # Community response wraps the page in {results, total}; not a bare list.
+        response = await self._request(
+            "GET", f"/groups/{group_id}/members/search", params={"query": query},
+        )
+        return [GroupMember(**item) for item in response["results"]]
+
+    async def revoke_group_invite(self, group_id: str, user_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/invites/{user_id}",
+        )
+
+    async def create_instance_announcement(self, world_id: str, instance_id: str,
+                                           title: str, message: str) -> dict:
+        # 规范要求调用者本人必须在该实例内；不在房或非群实例时服务端返回 403。
+        return await self._request(
+            "POST", f"/instances/{world_id}:{instance_id}/announce",
+            json={"title": title, "message": message},
+        )
+
+    async def get_instance_short_name(self, world_id: str, instance_id: str) -> dict:
+        return await self._request(
+            "GET", f"/instances/{world_id}:{instance_id}/shortName",
+        )
+
+    async def get_group_posts(self, group_id: str, n: int = 20, offset: int = 0,
+                              *, public_only=None) -> List["GroupPost"]:
+        # GroupPostsResponse wraps the page in {posts, total}; not a bare list.
+        response = await self._request(
+            "GET", f"/groups/{group_id}/posts",
+            params={"n": n, "offset": offset,
+                    **({"publicOnly": public_only} if public_only is not None else {})},
+        )
+        return [GroupPost(**item) for item in response["posts"]]
+
+    async def create_group_post(self, group_id: str, title: str, text: str,
+                                visibility: str, send_notification: bool = False,
+                                role_ids=None) -> "GroupPost":
+        body = {"title": title, "text": text, "visibility": visibility,
+                "sendNotification": send_notification}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        response = await self._request("POST", f"/groups/{group_id}/posts", json=body)
+        return GroupPost(**response)
+
+    async def update_group_post(self, group_id: str, post_id: str, title: str, text: str,
+                                visibility: str, send_notification: bool = False,
+                                role_ids=None) -> "GroupPost":
+        # update 复用 CreateGroupPostRequest，四个字段都必须给全。
+        body = {"title": title, "text": text, "visibility": visibility,
+                "sendNotification": send_notification}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        response = await self._request(
+            "PUT", f"/groups/{group_id}/posts/{post_id}", json=body)
+        return GroupPost(**response)
+
+    async def delete_group_post(self, group_id: str, post_id: str) -> dict:
+        return await self._request(
+            "DELETE", f"/groups/{group_id}/posts/{post_id}",
+        )
+
+    async def get_group_announcement(self, group_id: str) -> "GroupAnnouncement":
+        # 没有公告时返回空对象，不是 404；空对象的 is_empty 为 True。
+        response = await self._request("GET", f"/groups/{group_id}/announcement")
+        return GroupAnnouncement(**response)
+
+    async def get_group_calendar_events(self, group_id: str, n: int = 20, offset: int = 0,
+                                        *, after=None, sort=None,
+                                        month_date=None) -> List["CalendarEvent"]:
+        params = {"n": n, "offset": offset}
+        if after is not None:
+            params["after"] = after
+        if sort is not None:
+            params["sort"] = sort
+        if month_date is not None:
+            params["date"] = month_date
+        response = await self._request("GET", f"/calendar/{group_id}", params=params)
+        return [CalendarEvent(**item) for item in response]
+
+    async def get_group_calendar_event(self, group_id: str, event_id: str) -> "CalendarEvent":
+        response = await self._request("GET", f"/calendar/{group_id}/{event_id}")
+        return CalendarEvent(**response)
+
+    async def create_group_calendar_event(self, group_id: str, title: str, description: str,
+                                          category: str, access_type: str, starts_at: str,
+                                          ends_at: str, *, send_notification=False,
+                                          role_ids=None, platforms=None,
+                                          languages=None, tags=None) -> "CalendarEvent":
+        # isDraft 默认 true，不显式传 false 就会建出草稿，群日历上看不到。
+        body = {"title": title, "description": description, "category": category,
+                "accessType": access_type, "startsAt": starts_at, "endsAt": ends_at,
+                "sendCreationNotification": send_notification, "isDraft": False}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if platforms:
+            body["platforms"] = list(platforms)
+        if languages:
+            body["languages"] = list(languages)
+        if tags:
+            body["tags"] = list(tags)
+        response = await self._request("POST", f"/calendar/{group_id}/event", json=body)
+        return CalendarEvent(**response)
+
+    async def update_group_calendar_event(self, group_id: str, event_id: str, title: str,
+                                          description: str, category: str, access_type: str,
+                                          starts_at: str, ends_at: str, *,
+                                          send_notification=False, role_ids=None,
+                                          platforms=None, languages=None,
+                                          tags=None) -> "CalendarEvent":
+        body = {"title": title, "description": description, "category": category,
+                "accessType": access_type, "startsAt": starts_at, "endsAt": ends_at,
+                "sendCreationNotification": send_notification, "isDraft": False}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if platforms:
+            body["platforms"] = list(platforms)
+        if languages:
+            body["languages"] = list(languages)
+        if tags:
+            body["tags"] = list(tags)
+        response = await self._request(
+            "PUT", f"/calendar/{group_id}/{event_id}/event", json=body)
+        return CalendarEvent(**response)
+
+    async def delete_group_calendar_event(self, group_id: str, event_id: str) -> dict:
+        return await self._request("DELETE", f"/calendar/{group_id}/{event_id}")
+
+    async def create_instance(self, group_id: str, world_id: str, group_access_type: str,
+                              region: str, *, role_ids=None, age_gate=None,
+                              queue_enabled=None, display_name=None,
+                              closed_at=None) -> "Instance":
+        # 群实例：type 固定 group，ownerId 即 groupId。
+        body = {"worldId": world_id, "type": "group", "ownerId": group_id,
+                "region": region, "groupAccessType": group_access_type}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if age_gate is not None:
+            body["ageGate"] = age_gate
+        if queue_enabled is not None:
+            body["queueEnabled"] = queue_enabled
+        if display_name is not None:
+            body["displayName"] = display_name
+        if closed_at is not None:
+            body["closedAt"] = closed_at
+        response = await self._request("POST", "/instances", json=body)
+        return Instance(**response)
+
+    async def close_instance(self, world_id: str, instance_id: str, *,
+                             hard_close=None, closed_at=None) -> "Instance":
+        # 不带 closedAt 为立即关闭；带则只设定关闭时间。
+        params = {}
+        if hard_close is not None:
+            params["hardClose"] = hard_close
+        if closed_at is not None:
+            params["closedAt"] = closed_at
+        response = await self._request(
+            "DELETE", f"/instances/{world_id}:{instance_id}",
+            **({"params": params} if params else {}))
+        return Instance(**response)
 
     async def get_group_member(self, group_id: str, user_id: str) -> Optional[GroupMember]:
         try:

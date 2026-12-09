@@ -132,10 +132,18 @@ class SessionSnapshot:
 
 @dataclass(frozen=True)
 class SafeEvent:
+    """监听层能交出去的事件元数据。
+
+    默认只带类型与稳定标识，不含任何文本。`payload` 是**唯一**的例外，
+    且仅对 notification-v2 开放：那里承载群公告/群帖等需要展示的标题与
+    正文，由监听层按白名单裁剪后放入（见 vrc_ws._notification_payload）。
+    其它事件类型的 payload 恒为 None。
+    """
     type: str
     generation: int
     resource_id: str | None = None
     correlation_id: str | None = None
+    payload: object = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -661,19 +669,34 @@ class VRCCore:
 
     def publish_ws_event(self, event):
         snapshot = self.inspect_session()
+        # 必须与 vrc_ws._ALLOWED 一致：这里是第二道门，少一项会被静默丢弃。
         allowed = {"friend-online", "friend-offline", "friend-location", "user-update", "user-location",
-                   "notification", "group-member-updated", "group-role-updated"}
+                   "notification", "notification-v2",
+                   "group-member-updated", "group-role-updated"}
         if (self.closed or not isinstance(event, SafeEvent) or event.type not in allowed or
                 event.generation != snapshot.generation or snapshot.state != "authenticated"):
             return False
         for value in (event.resource_id, event.correlation_id):
             if value is not None and (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)):
                 return False
+        # payload 只允许是监听层裁剪过的 dict，且只有 notification-v2 能带。
+        if event.payload is not None:
+            if event.type != "notification-v2" or not isinstance(event.payload, dict):
+                return False
         try:
             self.events.put_nowait(event)
             return True
         except asyncio.QueueFull:
+            # 邮箱满意味着这段事件流出现缺口，必须留痕而不是只加计数。
             self.event_gap += 1
+            try:
+                from .audit import audit_ws_drop
+            except ImportError:
+                # 测试中本模块可能被当作顶层模块加载，没有父包。
+                pass
+            else:
+                audit_ws_drop("core_mailbox_full", event_type=event.type,
+                              detail=f"累计缺口 {self.event_gap}")
             return False
 
     async def next_ws_event(self):

@@ -26,39 +26,52 @@ sub_plugins = nonebot.load_plugins(
 driver = get_driver()
 
 _vrc_ws = None
+_pusher = None
 
 
 @driver.on_startup
 async def start_vrc_ws():
-    """启动 VRChat WebSocket 监听。
+    """启动 VRChat WebSocket 监听与通知推送。
 
-    独立任务，不等待握手，不发送业务通知。
+    WS 独立任务，不等待握手；推送器消费核心的事件队列，只处理
+    notification-v2（群公告/群帖/群活动等）。
     """
-    global _vrc_ws
+    global _vrc_ws, _pusher
     from .services.vrc_adapter import get_vrc_core
+    from .services.notification_pusher import NotificationPusher
     from .utils.VRC.vrc_ws import VRCWebSocket
 
+    core = get_vrc_core()
     if _vrc_ws is None:
-        _vrc_ws = VRCWebSocket(get_vrc_core())
+        _vrc_ws = VRCWebSocket(core)
     _vrc_ws.start()
+    if _pusher is None:
+        _pusher = NotificationPusher(core)
+    _pusher.start()
 
 
 @driver.on_shutdown
 async def shutdown_all():
     """按依赖顺序释放本插件持有的资源。
 
-    顺序不可调换：先停 WS，再停 Core（含在途最终发送收齐），最后 HTTP 客户端。
+    顺序不可调换：先停推送器（它在等 Core 的事件队列），再停 WS，
+    再停 Core（含在途最终发送收齐），最后 HTTP 客户端。
     NoneBot 关闭钩子按注册逆序执行，这里手动串联以固定顺序。
     """
-    global _vrc_ws
+    global _vrc_ws, _pusher
     from .services.vrc_adapter import close_vrc_core
     from .utils import get_vrc_client
 
     try:
         try:
-            if _vrc_ws is not None:
-                await _vrc_ws.close()
-                _vrc_ws = None
+            try:
+                if _pusher is not None:
+                    await _pusher.close()
+                    _pusher = None
+            finally:
+                if _vrc_ws is not None:
+                    await _vrc_ws.close()
+                    _vrc_ws = None
         finally:
             await close_vrc_core()
     finally:

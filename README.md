@@ -8,10 +8,11 @@
 
 | 模块 | 命令数 | 说明 |
 |------|--------|------|
-| 查询 | 2 | 用户位置、群实例 |
-| 群管理 | 12 | 成员/角色/公告/审核/封禁管理 |
+| 查询 | 4 | 用户位置、群实例、开房、关房 |
+| 群管理 | 18 | 成员/名单/搜索/角色/公告/群帖/活动/审核/封禁/房内公告；公告、群帖、活动各收成一个命令 + 子命令 |
 | 用户绑定 | 5 | QQ↔VRChat 账号绑定与查询 |
-| 群组绑定 | 1 | QQ 群与 VRChat 群组绑定管理 |
+| 群组绑定 | 2 | QQ 群与 VRChat 群组绑定管理、欢迎消息 |
+| 业务配置 | 1 | 命令开关与通知订阅 |
 | 系统 | 3 | 登录、两步验证、Cookie 直登 |
 
 ---
@@ -166,10 +167,18 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
-| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset |
+| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset；每条附带实例标识、短链、准入状态与限制标签 |
+| `#gcreate [目标] <世界ID> [access=members\|plus\|public] [region=us\|use\|eu\|jp] [18+] [queue] [role=grol_x] [name=房名]` | 群聊可省略目标 | 创建群实例；成功后自动取短链，并给出配套的 `#iannounce` 用法 |
+| `#gclose [目标] <实例标识> [hard] [at=<ISO时间>]` | 实例标识取自 `#instances` 的「实例 ...」一行 | 关闭实例；`hard` 立即踢人，`at=` 只设定关闭时间，两者互斥 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
 > `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
+>
+> 实例短链优先用 `shortName`，为空时回退到必有的 `secureName`。准入状态（可进/排队/已满/未知）只依据接口返回的 `hasCapacityForYou`、`queueEnabled`+`queueSize`、`full` 判断，**没有信号时报告“未知”，不猜成可进**。限制标签（18+/限模型等级/已排定关闭/已关闭）只描述限制，不表达是否进得去；`minimumAvatarPerformance` 为 `None` 表示不限制，不产出标签。`roleRestricted` 在社区规范中没有语义定义、且会缺失或为 null，**当前不展示**。
+
+每条实例会打印「实例 wrld_xxx:12345~region(jp)」这一行，它就是 `#gclose` 与 `#iannounce` 需要的**实例标识**，可直接复制。
+
+> **`#gcreate` 的两条硬约束**：`type` 固定为 `group`、`ownerId` 必须是群 ID，这两项都不来自用户输入，避免建出非群实例。`role=grol_x` 白名单**只在 `access=members` 下生效**（规范原文如此），对 `plus`/`public` 传入会被拒绝而不是静默忽略。建实例需要 bot 具备对应的 `group-instance-*-create` 权限，缺失时服务端返回 403，命令按“未执行”明确反馈，不记为结果未知。
 
 ### 用户绑定
 
@@ -197,23 +206,103 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#gmembers [目标] [页] [roleId=...] [sort=joinedAt:asc/desc] [contains=...]` | 默认20条远端当前页 | 排除API调用者；contains仅本页，满页仅可能下一页，不报全群总数 |
+| `#gbans [目标] [页] [contains=...]` | 默认20条远端当前页 | 群封禁名单；显示名优先，缺失时回退 userId |
+| `#ginvites [目标] [页] [contains=...]` | 默认20条远端当前页 | 已发出但未被接受的邀请 |
+| `#gsearch [目标] <关键词>` | 关键词 1–100 字符 | 按显示名搜索成员；该接口不提供 offset，只在单次响应内本地分页 |
+| `#guninvite <用户ID>` | `#guninvite usr_xxx` | 撤回发给该用户的入群邀请（二次确认） |
 | `#ginvite <用户ID>` | `#ginvite usr_xxx` | 邀请用户加入**选定目标**的群组 |
 | `#gkick <用户ID>` | `#gkick usr_xxx` | 从**选定目标**的群组踢出成员（二次确认） |
 | `#gban <用户ID>` | `#gban usr_xxx` | 封禁**选定目标**的群组成员（二次确认） |
 | `#gunban <用户ID>` | `#gunban usr_xxx` | 解封**选定目标**的群组成员 |
 | `#grole [目标] list/show/add/remove` | `#grole grp_x add usr_x grol_x` | 精确角色ID或名称；add/remove预览后yes，单角色操作，不提供set/CAS |
+| `#grole [目标] new <名称> [perm=a,b] [desc=说明]` | `#grole new VIP perm=group-instance-plus-create` | 创建角色；不自动授予任何成员 |
+| `#grole [目标] edit <角色> [name=新名] [perm=a,b] [desc=说明]` | `#grole edit grol_x perm=group-audit-view` | 修改角色定义；`perm=` 是**整体替换**，不是增量 |
+| `#grole [目标] del <角色>` | `#grole del grol_x` | 删除角色定义；管理角色与默认角色会被拒绝 |
+
+> **`#grole` 的三个权限节点**：`list`/`show` 走 `vrc.group.roles.read`；`add`/`remove` 改**成员归属**，走 `vrc.group.roles.assign`；`new`/`edit`/`del` 改**角色定义本身**，走 `vrc.group.roles.manage`。三者分开是因为「能列角色」不代表「能给成员发角色」，更不代表「能删角色」。命令层和 `OperationSpec` 用的是同一套映射——后者决定 Core 在执行前与发送前各查哪个节点，只改命令层会让拆分空转。
 | `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
-| `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 替换选定群的当前公告，不是新增帖子；二次确认 |
-| `#gdelannounce <公告ID>` | 旧格式只提示未执行 | 按ID删除路径未获协议支持，不静默改为删除当前公告 |
+| `#gannounce [目标] list` | 需显式给出（无子命令只回用法） | 查看当前公告（含标题、正文、更新时间） |
+| `#gannounce [目标] set <标题>`<br>`<正文>` | 标题后换行接正文 | **替换**当前公告；该接口只有一个公告位，二次确认 |
+| `#gannounce [目标] del` | — | 删除当前公告；先展示内容再确认 |
 | `#gaudit` | 直接发送 | 查看**选定目标**的群组审核日志（最近50条） |
+| `#gposts [目标] list [页] [public_only=true] [contains=...]` | 默认子命令，可省略 | 列出群帖：ID / 标题 / 摘要 / 字数 / 时间 |
+| `#gposts [目标] show <帖子ID>` | 帖子ID 取自 `list` | 查看单帖全文与元信息 |
+| `#gposts [目标] add [public] [notify] [role=grol_x] <标题>`<br>`<正文>` | 标题后换行接正文 | 发布群帖；`group`/`public` 控制可见范围，二次确认 |
+| `#gposts [目标] edit <帖子ID> [public] [notify] [role=] <标题>`<br>`<正文>` | 帖子ID 取自 `list` | 整篇覆盖；update 复用创建 schema，四个字段必填 |
+| `#gposts [目标] del <帖子ID>` | 帖子ID 取自 `list` | 删除群帖（二次确认，不可恢复） |
+| `#gcal [目标] list [页] [after=<ISO时间>] [sort=startTime_ascending]` | 默认子命令，可省略 | 列出群活动：标题 / 时间(UTC) / 分类 / 摘要 |
+| `#gcal [目标] show <活动ID>` | 活动ID 以 `cal_` 开头 | 单场活动详情：时间、分类、可见范围、角色限制、简介等 |
+| `#gcal [目标] add <开始> <结束> [public] [notify] <标题>`<br>`<简介>` | 时间如 `2026-12-25 20:00` | 创建活动；不是草稿，会直接上群日历 |
+| `#gcal [目标] edit <活动ID> [public] [notify] <标题>`<br>`<简介>` | 活动ID 取自 `list` | 修改标题/简介/可见性；**时间保持不变** |
+| `#gcal [目标] del <活动ID>` | 活动ID 取自 `list` | 删除活动（二次确认） |
+| `#iannounce [群目标] <实例标识> <公告内容>` | 实例标识取自 `#instances` 的「实例 ...」一行 | 向**房内**在场用户广播公告；首行即标题，与 `#gannounce` 的群公告不是同一接口 |
+
+> **命令形态**：公告与群帖都收成一个命令 + 子命令（`list`/`set`/`del`、`list`/`show`/`add`/`edit`/`del`），活动为 `#gcal list`/`show`，**每个子命令独立鉴权**。不做“先选后改”的会话态：NoneBot 给每条消息新建 `state`，跨命令不共享，硬造选中态只会引入 TTL、作用域、失效这些额外复杂度。
+>
+> **无子命令时的行为**：原则是**不得产生任何副作用**。`#gposts`、`#gcal`、`#grole` 默认 `list`（只读）；`#gannounce` 和 `#bot` 无子命令时只回用法，不做任何动作。`#gannounce` 曾经把“无子命令但写了内容”当作 `set`，导致拼错一个词就弹出替换确认，已移除。
+>
+> **帮助按权限裁剪（可选）**：设 `VRC_STRICT_HELP=1` 后，子命令帮助只列出调用者确实有权限的部分，并在一条都不可见时明确告知无权；不会提示“还有更多”。默认关闭。详见 [配置指南](CONFIG_GUIDE.md)。
+>
+> **帮助与子命令同源**：帮助文本不再是硬编码字符串，而是由结构化的 `CommandHelp` / `Subcommand` 生成——子命令名、权限节点、帮助行绑在一处。此前三者各写一遍，`#grole` 的白名单就漏掉了 `new`/`edit`/`del`，导致那三个子命令实际不可用。
+>
+> **列表只给索引，详情按 ID 取**：`list` 输出 ID、标题、摘要、字数与时间，长正文不在列表里铺开，避免刷屏；看全文用 `show <ID>`。三类标识互不相同，不能混用：公告 `gpos_`、群帖 `not_`、活动 `cal_`。
+>
+> **ID 可以只写开头几位**（短哈希语义，与 git 一致）：至少 4 位，例如 `#gposts show 3fa1`。规则是**唯一命中才执行**——命中多条会拒绝并列出候选让你补全，绝不会替你挑一个。`not_` 前缀可省略，补上再比对。写操作（`edit`/`del`）同样走这条判定，不存在“歧义时取第一个”。
+>
+> **为什么群帖的 show 要在列表里翻找**：`posts` 没有 `GET .../posts/{id}` 端点，只有列表、PUT、DELETE。所以 `#gposts show` 会按 20 条一页扫描（上限 5 页）直到命中该 ID，页数有界。活动的 `GET /calendar/{groupId}/{calendarId}` 是真正的单查端点，`#gcal show` 直接请求。
+
+> **活动的三个实现要点**：① 规范里 `isDraft` 默认 **true**，不显式传 `false` 会建出草稿、群日历上看不到——代码里一律显式给 `false`。② 时间按**宿主本地时区**补全，`2026-12-25 20:00` 与 `12-25 20:00` 都能用（省略年份时取最近一次未过去的同月日）；已带 `Z`/`+08:00` 的输入原样尊重，不再套本地时区。③ `edit` **不改时间**：`UpdateCalendarEventRequest` 里时间字段可选，但省略时服务端行为不明确，因此显式回填原值，避免"只想改标题却把时间清空"。
+>
+> **公告 vs 群帖**：公告**只有一个公告位**，`set` 是整体替换；需要多条内容请用 `#gposts`。标识也不同：公告是 `gpos_`，群帖是 `not_`。`#gannounce del` 不接受 ID——VRChat 的删除端点只清空当前那一条，不能定向删。
+
+> **`#grole` 的两条路径**：`add`/`remove` 改的是**某成员的角色归属**；`new`/`edit`/`del` 改的是**角色定义本身**。`perm=` 只接受规范里的 `group-*` 权限名，**不支持 `"*"` 通配**（那等于一次把群交出去）；拼错的值会直接拒绝而不是静默丢弃。删除前会读一次角色定义，`isManagementRole` 或 `defaultRole` 为真时拒绝执行，避免 bot 自己失权。`edit` 修改管理角色的权能集合同样会被拒绝。
+
+> **为什么用 posts 而不是旧公告接口**：规范在 `createGroupAnnouncement` 上明确写着它会**清空该群原有全部公告**，并要求“改用 posts”。`#gannounce set` 仍走旧接口，只是为了保留“一个公告位”的既有语义；需要多条并存的内容请用 `#gposts`。
+
+> **`#iannounce` 的前提**：VRChat 要求调用者**本人必须在该实例内**，且目标必须是群实例。bot 是否在房内由部署者自行负责，插件不会自动进房；不满足时服务端返回 403，命令会明确说明这一原因，而不是笼统报失败。该端点响应在社区规范中标为 `Unknown`，因此只在 200 时确认“已受理”，不推断送达情况。
 
 > **执行一致性**：先解析目标，再交给 OBLP 授权；确认与每次执行检查同一个目标。默认映射变更不会偷偷替换已确认目标。
 
 ### 配置管理
 
 `#bot` 要求 `vrc.config.manage`，可由运行时用户或权限组授权。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
+
+`#bot switch` 可用项：`admin_ops`、`user_bind`。
+
+### VRChat 通知推送
+
+bot 会把 VRChat 侧的**群相关通知**转发到绑定了该群的 QQ 群。**默认全部关闭**，按类型逐个订阅：
+
+```
+#bot notify                    查看当前订阅状态
+#bot notify all on             订阅全部类型
+#bot notify announcement on    只订阅群公告
+#bot notify post off           取消群帖
+```
+
+可订阅的类型（短名为命令里可用的写法）：
+
+| 短名 | 通知类型 | 说明 |
+|---|---|---|
+| `announcement` | `group.announcement` | 群公告 |
+| `post` | `group.post` | 群帖 |
+| `event` | `group.event.created` | 新建群活动 |
+| `event-starting` | `group.event.starting` | 群活动即将开始 |
+| `invite` | `group.invite` | 群邀请 |
+| `joinrequest` | `group.joinRequest` | 入群申请 |
+| `transfer` | `group.transfer` | 群转让 |
+| `informative` | `group.informative` | 群通知 |
+| `event-announcement` | `event.announcement` | 活动公告（不带 `group.` 前缀） |
+
+完整类型名同样可用（`#bot notify group.post on`），两种写法等价。未知类型直接拒绝，不做模糊匹配——猜错等于悄悄改错订阅。
+
+> **为什么 `all` 只是选择器而不是总开关**：`all` 会被展开成对每种类型逐个写入，存储里只有「类型 → 开关」这一层。如果额外加一个总开关字段，两者就会叠加成两层——用户关掉某个类型却仍收不到（或反过来），又判断不出是哪层拦住的。
+
+> **为什么用 `notification-v2` 而不是 `group-*` 事件**：WS 的群事件只有 `group-joined` / `group-left` / `group-member-updated` / `group-role-updated` 四种，它们只说明「某事变了」——`group-member-updated` 的规范原文是 "the user's group membership changes"，指的是**你自己**的成员身份。这些事件不带内容，推不出有价值的信息。`notification-v2` 才带群公告/群帖的标题与正文。
+
+> **推送的边界**：它不是命令响应，**没有可信的 QQ 事件上下文**，因此不走授权链，只读取已缓存的「VRC 群 → QQ 群」绑定关系。内容经过两道裁剪：监听层只留白名单字段（`type`/`title`/`message`/`link` 与 `data` 里若干具名键），提取层再清洗——规范里有 `titleKey`/`messageKey` 暗示顶层字段可能是本地化模板 key，**看起来像 key 就丢弃**，宁可少展示也不把 `notification.group.post.title` 发到群里。没有在线 bot 时直接跳过，不排队重放。
 
 详细配置、节点、限时授权和迁移步骤见 [配置指南](CONFIG_GUIDE.md)。
 
@@ -289,6 +378,64 @@ nonebot-plugin-localstore 决定（`data/vrc_toolbot/` 下有 `bindings.json`、
 启动钩子只启动独立WS任务，不等待握手、不发送业务通知。监听通过Core已提交generation取得局部token，固定WSS主机，禁重定向/proxy/transport日志；完整snapshot revision检查旧握手、连接和帧。401/403暂停该generation，同代状态变化不重试；429有效Retry-After不提前截断，预算内完整等待，超预算rate_paused直到换代/停止。事件只进入有界Core邮箱的allowlist标识元数据，不授权写操作、不声称可靠完整投递，也不以101或心跳续期HTTP认证。
 
 停止先WS，再Core及最终发送，最后HTTP；socket关闭失败可本地abort，仍未释放则保留资源并传播安全错误，允许幂等重试。ping/pong仅核对库配置，未真实连接或验收服务事件。详见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
+
+## 日志与审计
+
+这个 bot 面向公开部署，日志的首要目的是**审计**而不是调试：出问题时需要能回答「谁、何时、对哪个群、做了什么、结果如何」。
+
+### 一条核心原则：通过与拒绝都记
+
+只记录拒绝是个错误假设——它假设攻击者一定会被拦下。真正的风险恰恰是**授权通过了**：那才是造成影响的一步。若只有拒绝日志，事后无法区分「没人来过」和「有人来了并且成功了」。同理，操作成功也必须留痕，否则无法重建「谁在什么时候改了什么」。
+
+### 授权判定
+
+`authorize` 在统一出口记录每一次判定，不区分结果：
+
+```
+INFO     AUDIT AUTH ALLOW action=gkick source=qq_group:123456/user:789 target=grp_71a7ff59-... qq_group=123456
+WARNING  AUDIT AUTH DENY  action=gban source=qq_group:123456/user:999 target=grp_71a7ff59-... qq_group=123456 reason=❌ 缺少权限节点：vrc.group.ban
+```
+
+内部有十几个拒绝分支，逐个加日志既啰嗦又易漏，因此在出口统一记录。来源（QQ 群 + 用户 ID）与目标（VRC 群）都**完整记录不截断**——审计的意义就是定位到具体对象和人。
+
+### 操作结果
+
+所有改远端状态的调用都经过 `vrc_adapter.call_vrc`，一处埋点覆盖全部命令：
+
+```
+INFO     AUDIT OK     action=gkick operation=kick_user_from_group target=grp_... source=... status=succeeded
+WARNING  AUDIT FAILED action=gban operation=ban_user_from_group target=grp_... source=... status=failed delivery=blocked evidence=not_sent code=AuthBlocked
+```
+
+失败行带**投递态 / 执行证据 / 错误码**——这三者是区分「确定没执行」与「结果未知」的依据。
+
+**不经过 Core 的拒绝**同样留痕（`AUDIT REJECTED`）：确认失效、参数数量不符、调用非法。这类最值得关注——确认失效意味着有写操作在「已预览但被篡改或过期」的情况下被拦下。
+
+### 会话与事件
+
+| 事件 | 记录 |
+|---|---|
+| `SESSION ws_auth_blocked` | 凭证被服务端拒绝，等待换代 |
+| `SESSION ws_rate_paused` | 退避超出本地预算，暂停至换代 |
+| `WS_DROP <reason>` | 丢弃原因细分：`frame_too_large_or_not_text` / `type_not_allowed` / `content_not_object` / `notification_without_group` / `core_rejected` / `core_mailbox_full` |
+
+丢弃意味着「事件到了但我们没处理」，必须能统计与追查，否则出问题时无法判断是没收到还是被自己丢掉了。
+
+### 推送
+
+| 级别 | 内容 |
+|---|---|
+| DEBUG | 忽略的事件类型、监听层**裁剪后**的载荷、跳过原因（未绑定 / 未订阅 / 无在线 bot） |
+| INFO | `收到通知 · 群公告 · 群 grp_xxx · 首个展示行`；推送成功 |
+| WARNING/ERROR | 读绑定失败、发送失败 |
+
+### 脱敏
+
+- **auth token / cookie / 密码：任何级别都不记录。** WS 的 URL 带 token，任何日志都不引用它——底层库日志正是因此被禁用（`vrc_ws._WIRE_LOG`）。
+- **完整事件体**含 `receiverUserId` / `senderUserId` / `imageUrl` / `responses`。我们对事件做了两道字段裁剪，DEBUG 打的是**裁剪后**的结构，不是原始帧。
+- 通知正文只记标题；正文与安全无关且可能很长。
+
+`test_logging.py` 静态扫描所有日志语句，出现敏感字段名即失败，并断言 WS 日志不引用 `url`。
 
 ## 速率限制
 

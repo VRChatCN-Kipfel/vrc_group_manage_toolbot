@@ -38,16 +38,36 @@ ACTIONS = {
     "unbind": Action("vrc.binding.remove", "移除账号绑定", category="binding"),
     "bind_force": Action("vrc.binding.force", "强制绑定账号", category="binding", enabled_key="bind"),
     "gmembers": Action("vrc.group.members.read", "查询群成员", bound_group=True, category="admin"),
+    "gbans": Action("vrc.group.bans.read", "查询群封禁名单", bound_group=True, category="admin"),
+    "ginvites": Action("vrc.group.invites.read", "查询群邀请列表", bound_group=True, category="admin"),
+    "gsearch": Action("vrc.group.members.search", "按显示名搜索群成员", bound_group=True, category="admin"),
+    "guninvite": Action("vrc.group.invites.revoke", "撤回群邀请", bound_group=True, category="admin"),
     "ginvite": Action("vrc.group.invite", "邀请群成员", bound_group=True, category="admin"),
     "gkick": Action("vrc.group.kick", "踢出群成员", bound_group=True, category="admin"),
     "gban": Action("vrc.group.ban", "封禁群成员", bound_group=True, category="admin"),
     "gunban": Action("vrc.group.unban", "解封群成员", bound_group=True, category="admin"),
     "grole": Action("vrc.group.roles.assign", "分配群角色", bound_group=True, category="admin"),
+    # 角色命令按子命令拆成三个节点：只看、改成员归属、改角色定义本身。
+    # 能列角色不等于能给成员发角色，更不等于能删角色。
+    "grole_read": Action("vrc.group.roles.read", "查看群角色", bound_group=True, category="admin"),
+    "grole_manage": Action("vrc.group.roles.manage", "管理角色定义", bound_group=True, category="admin"),
     "grequests": Action("vrc.group.requests.read", "查询入群申请", bound_group=True, category="admin"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),
+    "gannounce_read": Action("vrc.group.announcements.read", "查看群公告", bound_group=True, category="admin"),
+    "ians": Action("vrc.instance.announce", "发送房内公告", bound_group=True, category="admin"),
     "gdelannounce": Action("vrc.group.announcements.delete", "删除群公告", bound_group=True, category="admin"),
+    "gposts": Action("vrc.group.posts.read", "查看群帖", bound_group=True, category="admin"),
+    "gcal": Action("vrc.group.calendar.read", "查看群活动", bound_group=True, category="admin"),
+    "gcal_add": Action("vrc.group.calendar.create", "创建群活动", bound_group=True, category="admin"),
+    "gcal_edit": Action("vrc.group.calendar.update", "修改群活动", bound_group=True, category="admin"),
+    "gcal_del": Action("vrc.group.calendar.delete", "删除群活动", bound_group=True, category="admin"),
+    "gpost": Action("vrc.group.posts.create", "发布群帖", bound_group=True, category="admin"),
+    "gpost_edit": Action("vrc.group.posts.update", "编辑群帖", bound_group=True, category="admin"),
+    "gpost_del": Action("vrc.group.posts.delete", "删除群帖", bound_group=True, category="admin"),
+    "gcreate": Action("vrc.instances.create", "创建群实例", bound_group=True, category="admin"),
+    "gclose": Action("vrc.instances.close", "关闭群实例", bound_group=True, category="admin"),
     "gaudit": Action("vrc.group.audit.read", "查询群审计", bound_group=True, category="admin"),
     "bindgroup_read": Action("vrc.group.binding.read", "查询群绑定", "both"),
     "bindgroup_manage": Action("vrc.group.binding.manage", "修改群绑定", "both"),
@@ -115,6 +135,49 @@ register_context_provider(VRCContextProvider())
 async def authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
                     expected_group_id: Optional[str] = None,
                     target_qq_group_id: Optional[str] = None) -> tuple[bool, str]:
+    """授权检查的公开入口，负责审计留痕。
+
+    **通过和拒绝都记录。** 只记拒绝是个错误假设——它假设攻击者一定会被
+    拦下。真正的风险恰恰是授权通过了：那才是造成影响的一步。只有拒绝
+    日志，事后无法区分「没人来过」和「有人来了并且成功了」。
+
+    记录内容：谁（QQ 用户/群）、对哪个 VRC 群、做了什么动作、判定结果、
+    若是拒绝则附原因。不含任何凭据。
+    """
+    allowed, message = await _authorize(bot, event, action_name,
+                                        target_group_id=target_group_id,
+                                        expected_group_id=expected_group_id,
+                                        target_qq_group_id=target_qq_group_id)
+    from .audit import audit_decision
+    target = target_group_id or expected_group_id
+    if target is None:
+        try:
+            target = resolve_target(event, None)
+        except Exception:
+            target = None
+    audit_decision(action_name, allowed=allowed,
+                   source=_source_label(event),
+                   target=target,
+                   qq_group=getattr(event, "group_id", None),
+                   reason=None if allowed else message)
+    return allowed, message
+
+
+def _source_label(event):
+    """把来源整理成 QQ 群/私聊 + 用户 ID，便于追查。"""
+    try:
+        group = getattr(event, "group_id", None)
+        user = getattr(event, "user_id", None)
+        if group is not None:
+            return f"qq_group:{group}/user:{user}"
+        return f"private:user:{user}"
+    except Exception:
+        return None
+
+
+async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
+                     expected_group_id: Optional[str] = None,
+                     target_qq_group_id: Optional[str] = None) -> tuple[bool, str]:
     """目标先解析，再交给 OBLP；不按本地名单或默认绑定裁决跨群授权。
 
     expected_group_id 保留旧调用参数兼容，含义是固定执行目标，不是当前绑定限制。

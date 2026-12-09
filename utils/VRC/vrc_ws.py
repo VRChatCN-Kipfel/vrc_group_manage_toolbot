@@ -20,8 +20,78 @@ from ...services.vrc_core import HandshakeError, SafeEvent
 
 
 _ALLOWED = frozenset({"friend-online", "friend-offline", "friend-location", "user-update",
-                      "user-location", "notification", "group-member-updated", "group-role-updated"})
+                      "user-location", "notification",
+                      # v2 通知承载群公告/群帖等需要展示的标题与正文，
+                      # 是唯一允许携带 payload 的类型。
+                      "notification-v2",
+                      "group-member-updated", "group-role-updated"})
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+
+
+def _get_logger():
+    """延迟取 logger：导入期 NoneBot 可能尚未初始化（单测会直接加载本模块）。"""
+    try:
+        from nonebot import logger
+        return logger
+    except Exception:
+        return None
+
+# notification-v2 里允许穿过监听层的字段。其余一律丢弃：
+# data 是 open oneOf，顶层还有 imageUrl / responses 等无关内容。
+_NOTIFICATION_FIELDS = ("type", "title", "message", "link")
+_NOTIFICATION_DATA_FIELDS = (
+    "groupId", "groupName", "ownerId", "ownerName",
+    "announcementTitle", "title", "postTitle", "eventTitle",
+    "managerUserDisplayName", "ownerUserDisplayName", "transferTargetDisplayName",
+)
+_GROUP_TOKEN = re.compile(r"grp_[A-Za-z0-9-]+")
+
+
+def _notification_payload(content):
+    """按白名单裁剪 notification-v2，并定位所属群。
+
+    返回 None 表示没有可用的群 ID：定位不到接收方，这条通知没有意义。
+    字段值只做浅层裁剪（只保留字符串），语义清洗在 event_payload 里做——
+    监听层不该关心“像不像本地化 key”。
+    """
+    kind = content.get("type")
+    if not isinstance(kind, str):
+        return None
+
+    data = content.get("data")
+    trimmed_data = {}
+    if isinstance(data, dict):
+        for key in _NOTIFICATION_DATA_FIELDS:
+            value = data.get(key)
+            if isinstance(value, str):
+                trimmed_data[key] = value
+
+    trimmed = {"data": trimmed_data}
+    for key in _NOTIFICATION_FIELDS:
+        value = content.get(key)
+        if isinstance(value, str):
+            trimmed[key] = value
+
+    # 优先取 data 里的群 ID，其次从 link 的 "group:grp_xxx" 里解析。
+    group_id = None
+    for key in ("groupId", "ownerId"):
+        candidate = trimmed_data.get(key)
+        if isinstance(candidate, str) and _GROUP_TOKEN.fullmatch(candidate):
+            group_id = candidate
+            break
+    if group_id is None:
+        link = trimmed.get("link")
+        if isinstance(link, str):
+            for match in _GROUP_TOKEN.finditer(link):
+                group_id = match.group(0)
+                break
+    if group_id is None:
+        return None
+
+    trimmed["groupId"] = group_id
+    return trimmed
+
+
 # websockets may log request URLs even at DEBUG; isolate and disable its logger.
 _WIRE_LOG = logging.Logger("vrc_ws_transport", level=logging.CRITICAL)
 _WIRE_LOG.disabled = True
@@ -162,26 +232,68 @@ class VRCWebSocket:
 
     def _parse(self, raw, generation):
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > self.limits.frame_bytes:
-            self.dropped += 1
+            self._drop("frame_too_large_or_not_text")
             return None
         try:
             data = json.loads(raw)
-            if not isinstance(data, dict) or data.get("type") not in _ALLOWED:
-                self.dropped += 1
+            if not isinstance(data, dict):
+                self._drop("frame_not_object")
+                return None
+            event_type = data.get("type")
+            if event_type not in _ALLOWED:
+                # 未登记类型：不记录内容，只记类型名，避免把未知载荷写进日志。
+                self._drop("type_not_allowed", event_type=event_type)
                 return None
             content = data.get("content")
             if isinstance(content, str):
                 content = json.loads(content)
             if not isinstance(content, dict):
-                self.dropped += 1
+                self._drop("content_not_object", event_type=event_type)
                 return None
-            # Only stable identifiers escape the listener; no text/location/payload.
-            resource = next((content[k] for k in ("userId", "groupId", "id")
-                             if isinstance(content.get(k), str) and _ID.fullmatch(content[k])), None)
-            return SafeEvent(data["type"], generation, resource_id=resource)
+            # group-member-updated / group-role-updated 把标识嵌在 member / role 里，
+            # 只在顶层找会永远取不到。
+            probe = content
+            for nested in ("member", "role"):
+                inner = content.get(nested)
+                if isinstance(inner, dict):
+                    probe = inner
+                    break
+            resource = next((probe[k] for k in ("groupId", "userId", "id")
+                             if isinstance(probe.get(k), str) and _ID.fullmatch(probe[k])), None)
+            payload = None
+            if event_type == "notification-v2":
+                # 仅此类型携带展示内容，且只取白名单字段。
+                payload = _notification_payload(content)
+                if payload is None:
+                    # 拿不到群 ID 的通知对我们没有用途（定位不到接收群）。
+                    self._drop("notification_without_group", event_type=event_type)
+                    return None
+                resource = payload.get("groupId") or resource
+            return SafeEvent(event_type, generation, resource_id=resource, payload=payload)
         except (ValueError, TypeError, RecursionError):
-            self.dropped += 1
+            self._drop("parse_error")
             return None
+
+    def _audit_session(self, change, generation, detail):
+        try:
+            from ...services.audit import audit_session
+        except ImportError:
+            return
+        audit_session(change, generation=generation, detail=detail)
+
+    def _drop(self, reason, *, event_type=None):
+        """记录一次丢弃。
+
+        丢弃意味着「事件到了但我们没处理」，公开部署时必须能统计与追查，
+        否则出问题时无法判断是没收到还是被自己丢掉了。
+        """
+        self.dropped += 1
+        try:
+            from ...services.audit import audit_ws_drop
+        except ImportError:
+            # 测试中本模块可能被当作顶层模块加载，没有父包。
+            return
+        audit_ws_drop(reason, event_type=event_type)
 
     def _delay(self, attempt, retry_after=None):
         cap = min(self.limits.backoff_cap, self.limits.backoff_base * 2 ** min(attempt, 20))
@@ -281,12 +393,17 @@ class VRCWebSocket:
                         del url
                     self.state, self.error_code = "connected", None
                     connected_at = self.clock()
+                    # 只报“连上了”，绝不输出 url —— 它带 auth token。
+                    logger = _get_logger()
+                    if logger:
+                        logger.info(f"VRChat WS 已连接（会话 {snapshot.generation}）")
                     while self._current(snapshot):
                         raw = await self._race(self._socket.recv(), snapshot)
                         event = self._parse(raw, snapshot.generation)
                         if event is not None and self._current(snapshot):
                             if not self.core.publish_ws_event(event):
-                                self.dropped += 1
+                                # Core 拒收：可能是会话已换代、邮箱已满。
+                                self._drop("core_rejected", event_type=event.type)
                 except HandshakeError as exc:
                     error = exc
                 except Exception as exc:
@@ -305,6 +422,8 @@ class VRCWebSocket:
                     continue
                 if error is not None and error.error_code == "auth_blocked":
                     self.state, self.error_code = "auth_blocked", "auth_blocked"
+                    self._audit_session("ws_auth_blocked", snapshot.generation,
+                                        "凭证被服务端拒绝，等待会话换代")
                     await self._wait_generation(snapshot)
                     attempt = 0
                     continue
@@ -316,6 +435,8 @@ class VRCWebSocket:
                     # Do not wait beyond local budget OR shorten the server bound.
                     # Pause this observed session until explicit session change/stop.
                     self.state, self.error_code = "rate_paused", "rate_limited"
+                    self._audit_session("ws_rate_paused", snapshot.generation,
+                                        f"退避 {delay:.0f}s 超出本地预算，暂停至换代")
                     observed = snapshot
                     while not self._closed and not self.core.closed:
                         observed = await self.core.wait_session_changed(observed)

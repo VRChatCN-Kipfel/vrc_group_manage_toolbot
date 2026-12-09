@@ -17,6 +17,24 @@ spec = importlib.util.spec_from_file_location("offline_roles.group_roles", ROOT 
 roles = importlib.util.module_from_spec(spec); sys.modules[spec.name] = roles; spec.loader.exec_module(roles)
 from offline_roles.vrc_core import VRCCore, Limits
 
+# help_view 是纯模块，不依赖 NoneBot，可单独加载。
+_help_spec = importlib.util.spec_from_file_location(
+    "offline_help_view", ROOT / "services/help_view.py")
+plugin_help = importlib.util.module_from_spec(_help_spec)
+sys.modules[_help_spec.name] = plugin_help
+_help_spec.loader.exec_module(plugin_help)
+# GROLE_HELP 定义在插件层，用 AST 抽出它的定义与依赖常量。
+_plugin_src = (ROOT / "plugins/group_roles.py").read_text(encoding="utf-8")
+_plugin_tree = __import__("ast").parse(_plugin_src)
+_help_node = next(n for n in _plugin_tree.body
+                  if isinstance(n, __import__("ast").Assign)
+                  and getattr(n.targets[0], "id", None) == "GROLE_HELP")
+_plugin_help_env = {"CommandHelp": plugin_help.CommandHelp,
+                    "Subcommand": plugin_help.Subcommand}
+exec(compile(__import__("ast").Module(body=[_help_node], type_ignores=[]),
+             "grole-help", "exec"), _plugin_help_env)
+plugin_help.GROLE_HELP = _plugin_help_env["GROLE_HELP"]
+
 
 class Lease:
     generation = 1
@@ -83,7 +101,10 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("grol_other", self.members)
         writes = [x for x in self.sends if x[0] != "GET"]
         self.assertEqual(writes, [("PUT", "/groups/grp_test/members/usr_test/roles/grol_target", {}), ("DELETE", "/groups/grp_test/members/usr_test/roles/grol_target", {})])
-        self.assertTrue(all(group == 7 and action == "grole" and context == {"target_group_id": "grp_test", "expected_group_id": "grp_test"} for group, action, context in self.checks))
+        # 成员归属走 assign 节点，读取走 read 节点；两者不再共用同一个 action。
+        self.assertTrue(all(group == 7 and context == {"target_group_id": "grp_test", "expected_group_id": "grp_test"} for group, action, context in self.checks))
+        self.assertTrue({action for _, action, _ in self.checks} <= {"grole", "grole_read"},
+                        f"未预期的 action：{ {a for _, a, _ in self.checks} }")
 
     async def test_confirmation_drift_revocation_expiry_and_replay(self):
         plan = await self.service.prepare(self.source, "grp_test", "usr_test", "Target", "add")
@@ -186,7 +207,11 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         import ast
         from unittest.mock import AsyncMock
         tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
-        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        # 异步 handler 之外，还依赖同步的分派辅助函数。
+        functions = [node for node in tree.body
+                     if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                     and node.name in {"handle_grole", "handle_grole_confirm",
+                                       "_action_for", "_parse_crud_args"}]
         for function in functions:
             function.decorator_list = []
             function.args.defaults = []
@@ -201,7 +226,18 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
               "split_target": lambda text: (text.split(maxsplit=1)[0], text.split(maxsplit=1)[1]),
               "resolve_group_target": resolver, "authorize_bounded": AsyncMock(return_value=(True, "")),
               "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService, "RoleError": roles.RoleError,
-              "send_long_message": long_message}
+              "send_long_message": long_message,
+              # 模块级常量不会随函数一起被 exec，需要手工带入。
+              # 子命令表与帮助共用同一份定义，直接带进来。
+              "GROLE_HELP": plugin_help.GROLE_HELP,
+              "_SUBCOMMANDS": frozenset(s.name for s in plugin_help.GROLE_HELP.subcommands),
+              "Subcommand": plugin_help.Subcommand,
+              "CommandHelp": plugin_help.CommandHelp,
+              "render_help": plugin_help.render_help,
+              "collect_allowed": plugin_help.collect_allowed,
+              "global_config": SimpleNamespace(is_strict_help=False),
+              "RoleDefinitionService": roles.RoleDefinitionService,
+              "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "actual-role-plugin", "exec"), ns)
         for command in ("list", "show Target", "set usr_test Target"):
             with self.assertRaises(Stop):
@@ -225,7 +261,11 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         import ast
         from unittest.mock import AsyncMock
         tree = ast.parse((ROOT / "plugins/group_roles.py").read_text(encoding="utf-8"))
-        functions = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef)]
+        # 异步 handler 之外，还依赖同步的分派辅助函数。
+        functions = [node for node in tree.body
+                     if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                     and node.name in {"handle_grole", "handle_grole_confirm",
+                                       "_action_for", "_parse_crud_args"}]
         for function in functions:
             function.decorator_list = []; function.args.defaults = []
             for arg in function.args.args: arg.annotation = None
@@ -247,7 +287,17 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
                           "grole_cmd": matcher, "resolve_group_target": resolve,
                           "authorize_bounded": AsyncMock(return_value=(True, "")),
                           "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService,
-                          "RoleError": roles.RoleError, "send_long_message": messages.send_long_message}
+                          "RoleError": roles.RoleError, "send_long_message": messages.send_long_message,
+                          # 模块级常量不随函数一起 exec，需要手工带入。
+                          "GROLE_HELP": plugin_help.GROLE_HELP,
+                          "_SUBCOMMANDS": frozenset(s.name for s in plugin_help.GROLE_HELP.subcommands),
+                          "Subcommand": plugin_help.Subcommand,
+                          "CommandHelp": plugin_help.CommandHelp,
+                          "render_help": plugin_help.render_help,
+                          "collect_allowed": plugin_help.collect_allowed,
+                          "global_config": SimpleNamespace(is_strict_help=False),
+                          "RoleDefinitionService": roles.RoleDefinitionService,
+                          "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
                     exec(compile(ast.Module(body=functions, type_ignores=[]), "real-final-role-handler", "exec"), ns)
                     if failure == "closed": await lifecycle.close()
                     # Read is authorized by Core; actual final send independently fails.
@@ -265,7 +315,9 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
         auth = ModuleType("services.authorization"); auth.authorize = AsyncMock(return_value=(True, ""))
         utils = ModuleType("utils"); utils.get_vrc_client = lambda: None
         models = ModuleType("utils.VRC.vrc_models")
-        for name in ("User", "Group", "Instance", "GroupMember", "GroupRole", "Announcement", "AuditLogEntry"):
+        for name in ("User", "Group", "Instance", "GroupMember", "GroupRole", "Announcement",
+                     "AuditLogEntry", "InstanceShortName", "GroupPost", "GroupAnnouncement",
+                     "CalendarEvent"):
             setattr(models, name, object)
         # vrc_adapter 用 `from ..utils`，需要包上下文；用真实点分名加载。
         _pkg = "vrc_group_manage_toolbot"
@@ -315,3 +367,115 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(roles.ProtocolError): roles._parse(kind, httpx.Response(200, json=data))
         self.assertFalse(roles._validate("add", {"group_id": "grp_x", "user_id": "usr_x", "roleIds": []}))
         self.assertFalse(roles._validate("remove", {"group_id": "grp_x", "user_id": "usr_x", "role_id": "grol_x/path"}))
+
+
+class RoleDefinitionTests(unittest.IsolatedAsyncioTestCase):
+    """角色定义 CRUD，与成员角色归属是两条路径。"""
+
+    async def asyncSetUp(self):
+        self.bot = SimpleNamespace(self_id="12345")
+        self.event = SimpleNamespace(user_id=67890, group_id=11111)
+        self.sends = []
+        self.roles_state = [
+            {"id": "grol_plain", "name": "Plain", "groupId": "grp_test"},
+            {"id": "grol_admin", "name": "Admin", "groupId": "grp_test",
+             "isManagementRole": True},
+            {"id": "grol_default", "name": "Default", "groupId": "grp_test",
+             "defaultRole": True},
+        ]
+        async def authorize(bot, event, action, **context):
+            return True, ""
+        async def send(lease, spec, params):
+            path, kwargs = roles.role_transport(spec.key, params)
+            self.sends.append((spec.method, path, kwargs))
+            if spec.method == "GET":
+                return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+            if spec.method == "POST":
+                created = {"id": "grol_new", "name": kwargs["json"]["name"],
+                           "groupId": params["group_id"]}
+                self.roles_state.append(created)
+                return httpx.Response(200, json=created)
+            if spec.method == "DELETE":
+                self.roles_state = [r for r in self.roles_state
+                                    if r["id"] != params["role_id"]]
+                return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+            return httpx.Response(200, json=[dict(r) for r in self.roles_state])
+        self.core = VRCCore(Session(), send, authorize, limits=Limits(min_interval=.001))
+        # CRUD 的前置读取与删除读回都走 list，必须一并注册。
+        for spec in roles.role_operations():
+            self.core.register_operation(spec)
+        self.core.freeze_registry()
+        self.addAsyncCleanup(self.core.close)
+        self.definition = roles.RoleDefinitionService(self.core)
+
+    async def test_create_sends_name_and_permissions(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_create(
+            source, "grp_test", "New", permissions=["group-audit-view"])
+        # 创建不需要前置读取，预览阶段不应发出任何请求。
+        self.assertEqual(self.sends, [])
+        result, message = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        create = [s for s in self.sends if s[0] == "POST"][0]
+        self.assertEqual(create[1], "/groups/grp_test/roles")
+        self.assertEqual(create[2]["json"]["name"], "New")
+        self.assertEqual(create[2]["json"]["permissions"], ["group-audit-view"])
+        # 未提供的可选字段不应出现。
+        self.assertNotIn("description", create[2]["json"])
+        self.assertIn("grol_new", message)
+
+    async def test_update_requires_name_even_when_unchanged(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_update(
+            source, "grp_test", "grol_plain", permissions=["group-members-viewall"])
+        result, _ = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        put = [s for s in self.sends if s[0] == "PUT"][0]
+        self.assertEqual(put[1], "/groups/grp_test/roles/grol_plain")
+        # UpdateGroupRoleRequest 要求 name；未改名也要带上原名。
+        self.assertEqual(put[2]["json"]["name"], "Plain")
+
+    async def test_delete_refuses_management_and_default_roles(self):
+        source = self.core.source(self.bot, self.event)
+        for reference, keyword in (("grol_admin", "管理角色"), ("grol_default", "默认角色")):
+            with self.subTest(reference=reference):
+                with self.assertRaises(roles.RoleError) as caught:
+                    await self.definition.prepare_delete(source, "grp_test", reference)
+                self.assertIn(keyword, str(caught.exception))
+        # 拒绝发生在 prepare 阶段，不应产生任何 DELETE。
+        self.assertFalse([s for s in self.sends if s[0] == "DELETE"])
+
+    async def test_delete_plain_role_and_readback(self):
+        source = self.core.source(self.bot, self.event)
+        plan = await self.definition.prepare_delete(source, "grp_test", "grol_plain")
+        result, message = await self.definition.apply(source, plan)
+        self.assertEqual(result.status, "succeeded")
+        delete = [s for s in self.sends if s[0] == "DELETE"][0]
+        self.assertEqual(delete[1], "/groups/grp_test/roles/grol_plain")
+        # 读回确认角色已不存在。
+        self.assertIn("读回", message)
+        self.assertNotIn("仍包含", message)
+
+    def test_wildcard_permission_is_rejected(self):
+        """'*' 是全权限通配，聊天命令不提供。"""
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["*"]}))
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["group-fake-node"]}))
+        self.assertTrue(roles._validate("create", {
+            "group_id": "grp_a", "name": "R", "permissions": ["group-audit-view"]}))
+        # 重复权限也拒绝，避免无意义的重复项。
+        self.assertFalse(roles._validate("create", {
+            "group_id": "grp_a", "name": "R",
+            "permissions": ["group-audit-view", "group-audit-view"]}))
+
+    def test_required_fields_per_kind(self):
+        self.assertTrue(roles._validate("delete", {"group_id": "grp_a", "name": "R",
+                                                   "role_id": "grol_x"}))
+        # delete/update 必须带 role_id；create 必须不带。
+        self.assertFalse(roles._validate("delete", {"group_id": "grp_a", "name": "R"}))
+        self.assertFalse(roles._validate("create", {"group_id": "grp_a", "name": "R",
+                                                    "role_id": "grol_x"}))
+        # 未声明的字段不能塞进来。
+        self.assertFalse(roles._validate("create", {"group_id": "grp_a", "name": "R",
+                                                    "isManagementRole": True}))

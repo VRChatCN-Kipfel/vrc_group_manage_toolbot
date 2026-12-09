@@ -16,8 +16,17 @@ COMMAND_DEFAULTS = {
         "whereis": False, "instances": True, "whois": False,
         "bind": False, "confirm": False, "unbind": False, "bindinfo": True,
         "gmembers": False, "ginvite": False, "gkick": False, "gban": False,
+        "gbans": False, "ginvites": False, "gsearch": False, "guninvite": False,
         "gunban": False, "grole": True, "grequests": True, "gaccept": True,
-        "greject": True, "gannounce": False, "gdelannounce": False, "gaudit": False,
+        # 角色三个子权限的开关随 grole 一起：关掉 grole 即整族停用。
+        "grole_read": True, "grole_manage": True,
+        "greject": True, "gannounce": False, "gannounce_read": True,
+        "gdelannounce": False, "gaudit": False,
+        "ians": False,
+        "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,
+        "gcal": True, "gcal_add": False, "gcal_edit": False, "gcal_del": False,
+        # 通知订阅按类型分别存储（GroupConfig.notifications），不在此设总开关。
+        "gcreate": False, "gclose": False,
         "welcome": True, "welcome_set": True,
     }.items()
 }
@@ -33,6 +42,11 @@ class GroupConfig(BaseModel):
     qq_group_id: str
     default_vrc_group: Optional[str] = None
     notify_enabled: bool = False  # 旧通知字段保留，不作为欢迎发送总闸
+    # 各类 VRChat 通知的订阅状态：{notification_type: bool}。
+    # 不设单独的“总开关”字段 —— 那会与这里的逐类型开关叠加成两层，
+    # 用户关掉某个类型却仍收不到时无法判断是哪层拦住了。
+    # 批量开/关由命令层的 `all` 展开成逐项写入（见 event_payload.expand_selector）。
+    notifications: Dict[str, bool] = Field(default_factory=dict)
     admin_ops_enabled: bool = True
     allow_user_bind: bool = True
     welcome_message: Optional[str] = None
@@ -41,6 +55,23 @@ class GroupConfig(BaseModel):
     def model_post_init(self, __context):
         for name, defaults in COMMAND_DEFAULTS.items():
             self.commands.setdefault(name, CommandConfig(enabled=defaults["enabled"]))
+
+    def is_notification_enabled(self, notification_type: str) -> bool:
+        """未显式设置的类型默认关闭：推送是主动行为，需明确订阅。"""
+        return self.notifications.get(notification_type, False)
+
+    def set_notification(self, notification_type: str, enabled: bool):
+        from .event_payload import PUSHABLE_TYPES
+        if notification_type not in PUSHABLE_TYPES:
+            raise ValueError("unknown notification type")
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        self.notifications[notification_type] = enabled
+
+    def set_notifications(self, types, enabled: bool):
+        """批量设置；`all` 已由调用方展开成具体类型。"""
+        for kind in types:
+            self.set_notification(kind, enabled)
 
     def is_command_enabled(self, command_name: str) -> bool:
         if command_name in self.commands:

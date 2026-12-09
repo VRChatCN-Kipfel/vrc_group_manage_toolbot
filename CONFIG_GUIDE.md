@@ -79,11 +79,24 @@
 | 查询 | vrc.instances.read、vrc.users.locate、vrc.users.binding.read |
 | 用户绑定 | vrc.binding.create / confirm / remove / force |
 | 群绑定 | vrc.group.binding.read / manage |
-| 群管理 | vrc.group.members.read、invite、kick、ban、unban、roles.assign |
+| 群管理 | vrc.group.members.read、invite、kick、ban、unban、roles.read / assign / manage |
+| 名单与帖子 | vrc.group.bans.read、invites.read / revoke、members.search、posts.read / create / update / delete、calendar.read |
+| 群实例 | vrc.instances.create / close、vrc.instance.announce |
 | 申请与公告 | vrc.group.requests.read / accept / reject、announcements.create / delete、audit.read |
 | 欢迎与配置 | vrc.welcome.read / manage、vrc.config.manage |
 
 表中斜杠表示共享前缀的独立节点，不是实际节点字符串。认证、强制绑定、默认群映射及配置管理均由对应节点授权，不再设置本地超管身份门槛。
+
+### 严格帮助模式（可选）
+
+设环境变量 `VRC_STRICT_HELP=1` 后，子命令帮助会**按调用者权限裁剪**：只列出当前主体在这个目标群确实有权限的子命令。默认关闭，不设该变量时行为与之前完全一致。
+
+- 逐个子命令查权限，用各子命令自己的节点（例如 `#gposts` 会分别查 `posts.read` / `posts.create` / `posts.update` / `posts.delete`）
+- 一条都不可见时明确回复「请求被拒绝：你可能没有获取帮助的权限，详情请咨询管理员」，**不提示还有更多**——部署者的意图是让用户只知道自己能用的部分
+- 权限查询失败（服务不可用/超时）一律按无权限处理，失败即收紧，不因故障暴露全量能力
+- 这是部署侧策略，改完需重启；属于运营配置而非业务数据，因此用环境变量而非配置文件
+
+> 开销提示：严格模式下每渲染一次帮助要对每个子命令查一次权限。`#gposts` 有 5 个子命令就查 5 次（其中 list/show 共用 `posts.read`，实现上按 action 去重，实际 4 次）。普通模式无任何额外查询。
 
 OBLP 提供可信 `platform`、`user_id`、`role`、`group_id`、`bot_id`。group_id 始终是来源 QQ 群。本项目提供 vrc_account_bound、本次已解析的 vrc_group_id；默认映射管理另提供 target_qq_group_id，表示准备读取或修改哪个 QQ 群的默认映射。目标参数不是身份声明，需经解析后由后端授权。来源群和目标群分开，不覆盖 OBLP 保留键。
 
@@ -151,7 +164,7 @@ lookup冷热缓存、selector、instances canonical检查及bindgroup初次/GET�
 
 ## 单角色管理
 
-`#grole [目标] list`、`show <ID或精确名称>`、`add/remove <usr_用户> <角色ID或精确名称>`需原`vrc.group.roles.assign`节点。重复名称拒绝，名称不模糊匹配。add/remove先预览，30秒本地期限内yes只执行原来源、canonical、user、role、参数及generation绑定的计划；成员变化或会话换代需重新预览，最终消息再fresh授权。
+`#grole` 按子命令拆成三个节点：`list`/`show` 需 `vrc.group.roles.read`；`add`/`remove`（改成员归属）需 `vrc.group.roles.assign`；`new`/`edit`/`del`（改角色定义本身）需 `vrc.group.roles.manage`。能列角色不等于能给成员发角色，更不等于能删角色，因此不共用一个节点。重复名称拒绝，名称不模糊匹配。写操作先预览，30秒本地期限内yes只执行原来源、canonical、user、role、参数及generation绑定的计划；成员变化或会话换代需重新预览，最终消息再fresh授权。
 
 PUT/DELETE仅单角色路径，保留其他角色；读回用于观察，不能防止外部并发。未知写不自动重放/回滚，即使读回符合目标也不能证明本请求成功。`set`明确未提供，没有已核实原子整表替换/CAS或批量事务保障。真实角色权限/白名单与可赋角色政策仍需运营者决定并另行真实授权验收。
 
