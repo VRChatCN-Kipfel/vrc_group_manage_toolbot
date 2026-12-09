@@ -10,7 +10,7 @@ from .message_utils import core_error
 from ..utils import get_vrc_client
 from ..utils.VRC.vrc_models import (
     User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry,
-    InstanceShortName, GroupPost,
+    InstanceShortName, GroupPost, GroupAnnouncement,
 )
 
 # No unsupported whole-role-list PUT and no inferred system identity.
@@ -30,6 +30,8 @@ READS = {
     "search_groups_strict": ({"group_lookup"}, [Group], False),
     "get_instance_short_name": ({"ians"}, InstanceShortName, False),
     "get_group_posts": ({"gposts"}, [GroupPost], True),
+    # 读当前公告：没有公告时接口返回空对象，不是 404。
+    "get_group_announcement": ({"gannounce_read"}, GroupAnnouncement, True),
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
@@ -72,6 +74,7 @@ def _transport(name, p):
     if name == "revoke_group_invite": return group + "/invites/" + quote(p["user_id"], safe=""), {}
     if name == "get_group_join_requests": return group + "/requests", {"params": {"n": p.get("n", 60), "offset": p.get("offset", 0), **({"blocked": p["blocked"]} if "blocked" in p else {})}}
     if name == "get_group_audit_logs": return group + "/auditLogs", {"params": {"n": p.get("n", 50), "offset": 0}}
+    if name == "get_group_announcement": return group + "/announcement", {}
     if name == "invite_user_to_group": return group + "/invites", {"json": {"userId": p["user_id"]}}
     if name in {"kick_user_from_group", "unban_user_from_group"}:
         return group + ("/members/" if name == "kick_user_from_group" else "/bans/") + quote(p["user_id"], safe=""), {}
@@ -139,6 +142,7 @@ PARAMS = {
     "delete_group_announcement": ("group_id", "announcement_id"),
     "create_instance_announcement": ("world_id", "instance_id", "title", "message"),
     "get_instance_short_name": ("world_id", "instance_id"),
+    "get_group_announcement": ("group_id",),
     "get_group_posts": ("group_id", "n", "offset", "public_only"),
     # update 复用同一个 CreateGroupPostRequest（四个字段全必填），故与 create 同参。
     "create_group_post": ("group_id", "title", "text", "visibility", "notify", "role_ids"),

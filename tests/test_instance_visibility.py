@@ -418,5 +418,54 @@ class InstanceManagementContractTests(unittest.TestCase):
         self.assertEqual(captured["gclose__close_instance"].rejected_statuses, ())
 
 
+class AnnouncementContractTests(unittest.TestCase):
+    """群公告只有一个公告位，读取在“没有公告”时返回空对象而非 404。"""
+
+    def setUp(self):
+        authorization = ModuleType(f"{_pkg_ctx.PKG}.services.authorization")
+        async def authorize(*args, **kwargs):
+            raise AssertionError("contract tests must not authorize")
+        authorization.authorize = authorize
+        utils = ModuleType(f"{_pkg_ctx.PKG}.utils")
+        utils.get_vrc_client = lambda: None
+        self.patch = patch.dict(sys.modules, {
+            f"{_pkg_ctx.PKG}.services.authorization": authorization,
+            f"{_pkg_ctx.PKG}.utils": utils,
+        })
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def test_transport_and_validation(self):
+        path, kwargs = self.adapter._transport("get_group_announcement",
+                                               {"group_id": "grp_a"})
+        self.assertEqual(path, "/groups/grp_a/announcement")
+        self.assertEqual(kwargs, {})
+        self.assertTrue(self.adapter._validate("get_group_announcement",
+                                               {"group_id": "grp_a"}))
+        # 该端点不接受额外参数，尤其不能把公告 ID 塞进来。
+        self.assertFalse(self.adapter._validate("get_group_announcement",
+                                                {"group_id": "grp_a",
+                                                 "announcement_id": "gpos_x"}))
+
+    def test_empty_object_is_not_a_protocol_error(self):
+        """没有公告时接口返回空对象，必须解析成 is_empty 而不是报协议错误。"""
+        parsed = self.adapter._parse("get_group_announcement", models.GroupAnnouncement,
+                                     httpx.Response(200, json={}))
+        self.assertTrue(parsed.is_empty)
+        filled = self.adapter._parse("get_group_announcement", models.GroupAnnouncement,
+                                     httpx.Response(200, json={
+                                         "id": "gpos_1", "title": "T", "text": "X"}))
+        self.assertFalse(filled.is_empty)
+        self.assertEqual(filled.id, "gpos_1")
+
+    def test_announcement_id_prefix_differs_from_post(self):
+        """公告是 gpos_，群帖是 not_，两套标识不能混用。"""
+        ann = models.GroupAnnouncement(id="gpos_71a7ff59", title="T")
+        post = models.GroupPost(id="not_00000", groupId="grp_a")
+        self.assertTrue(ann.id.startswith("gpos_"))
+        self.assertTrue(post.id.startswith("not_"))
+
+
 if __name__ == "__main__":
     unittest.main()

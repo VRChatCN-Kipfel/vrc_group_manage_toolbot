@@ -406,113 +406,124 @@ async def handle_greject(bot: Bot, event: MessageEvent, args: Message = CommandA
         await greject_cmd.finish(format_error(error or "操作失败"))
 
 
-# ── gannounce ──
+# ── gannounce（群公告） ──
+# 群公告天然只有一条，所以不需要按 ID 选择：list 看当前这条，set 替换，del 清空。
+# 每个子命令独立鉴权（list→read，set→create，del→delete），不做跨消息的选中态。
 
 gannounce_cmd = on_command("gannounce", priority=5, block=True)
 
+_GANNOUNCE_USAGE = (
+    "用法: #gannounce [群目标] <子命令>\n"
+    "  list            查看当前公告（默认）\n"
+    "  set <标题>\\n<正文>  发布或替换当前公告\n"
+    "  del             删除当前公告\n"
+    "说明：该接口只有一个公告位，set 会整体替换，不是新增。多条内容请用 #gposts。"
+)
+
 
 @gannounce_cmd.handle()
-async def handle_gannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
-                               args: Message = CommandArg()):
-    gannounce_cmd = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, "gannounce")
-    group_id, text = await select_target(bot, event, gannounce_cmd, "gannounce", args.extract_plain_text().strip())
-    gannounce_cmd.target = group_id
-    lines = text.split("\n", 1)
+async def handle_gannounce(bot: Bot, event: MessageEvent, state: T_State,
+                           args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, "gannounce")
+    text = args.extract_plain_text().strip()
+    selector, remainder = split_target(text)
+    head = remainder.split(maxsplit=1)
+    sub = (head[0].lower() if head else "") or "list"
+    tail = head[1] if len(head) > 1 else ""
 
+    if sub not in {"list", "set", "del"}:
+        # 无子命令、但写了内容时，按 set 处理，避免用户被语法卡住。
+        if remainder:
+            sub, tail = "set", remainder
+        else:
+            await matcher.finish(format_error("未知子命令", _GANNOUNCE_USAGE))
 
-    title = lines[0].strip()
-    content = lines[1].strip() if len(lines) > 1 else ""
+    if sub == "list":
+        group_id, _ = await select_target(bot, event, matcher, "gannounce_read", selector or "")
+        matcher.target = group_id
+        success, ann, error = await call_authorized(bot, event, "gannounce_read", group_id,
+            get_vrc_client().get_group_announcement, group_id)
+        if not success or ann is None:
+            await matcher.finish(format_error(error or "读取公告失败"))
+        lines = [f"群 {group_id} 当前公告"]
+        if getattr(ann, "is_empty", True):
+            lines.append("（没有公告）")
+        else:
+            lines.append(f"标题：{ann.title or '（空）'}")
+            if ann.text and ann.text != ann.title:
+                lines.append(f"正文：{ann.text}")
+            if ann.updatedAt:
+                lines.append(f"更新：{ann.updatedAt}")
+        lines += ["", "替换：#gannounce set <标题>\\n<正文>", "删除：#gannounce del"]
+        await send_long_message(matcher, "\n".join(lines))
+        return
 
-    if not title:
-        await gannounce_cmd.finish(format_error("请提供公告标题"))
-
+    group_id, rest = await select_target(bot, event, matcher,
+        "gannounce" if sub == "set" else "gdelannounce",
+        ((selector + " ") if selector else "") + tail)
+    matcher.target = group_id
     state["group_id"] = group_id
-    state["title"] = title
-    state["content"] = content
-    await gannounce_cmd.send(f"⚠️ 此旧公告接口会替换当前公告，不是新增帖子。确认发布？\n目标群: {group_id}\n标题: {title}\n内容: {content}\n\n回复 'yes' 确认，其他任意键取消")
+    state["sub"] = sub
+
+    if sub == "set":
+        parts = rest.split("\n", 1)
+        title = parts[0].strip()
+        content = parts[1].strip() if len(parts) > 1 else ""
+        if not title:
+            await matcher.finish(format_error("请提供公告标题", _GANNOUNCE_USAGE))
+        if not content:
+            content = title
+        state["title"] = title
+        state["content"] = content
+        await matcher.send(
+            f"⚠️ 该接口只有一个公告位，此操作会**替换**当前公告。\n"
+            f"目标群: {group_id}\n标题: {title}\n内容: {content}\n\n"
+            "回复 'yes' 确认，其他任意键取消")
+        return
+
+    # del：先读出来展示，让用户确认删的是哪一条。
+    success, ann, error = await call_authorized(bot, event, "gannounce_read", group_id,
+        get_vrc_client().get_group_announcement, group_id)
+    if not success or ann is None:
+        await matcher.finish(format_error(error or "读取公告失败"))
+    if getattr(ann, "is_empty", True):
+        await matcher.finish(f"群 {group_id} 当前没有公告，无需删除。")
+    preview = [f"目标 VRChat 群：{group_id}", "将要删除的当前公告：",
+               f"标题：{ann.title or '（空）'}"]
+    if ann.text and ann.text != ann.title:
+        preview.append(f"正文：{ann.text}")
+    await matcher.send("\n".join(preview))
 
 
 @gannounce_cmd.got("confirm")
 async def handle_gannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
                                    confirm: str = ArgPlainText()):
-    gannounce_cmd = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, "gannounce")
-    gannounce_cmd.target = state["group_id"]
+    sub = state.get("sub")
+    action = {"set": "gannounce", "del": "gdelannounce"}.get(sub)
+    matcher = ProtectedMatcher(globals()["gannounce_cmd"], bot, event, action or "gannounce_read")
+    matcher.target = state.get("group_id")
     if confirm.strip().lower() != "yes":
-        await gannounce_cmd.finish("操作已取消")
+        await matcher.finish("操作已取消")
+    if action is None:
+        await matcher.finish("操作已失效，请重新发起")
 
-    allowed, error_msg = await authorize(bot, event, "gannounce", expected_group_id=state["group_id"])
+    allowed, error_msg = await authorize(bot, event, action,
+                                         expected_group_id=state["group_id"])
     if not allowed:
-        await gannounce_cmd.finish(error_msg)
-
-    await require_auth(gannounce_cmd)
-
+        await matcher.finish(error_msg)
+    await require_auth(matcher)
     client = get_vrc_client()
-    success, data, error = await call_authorized(bot, event, "gannounce", state["group_id"],
-        client.create_group_announcement,
-        state["group_id"],
-        state["title"],
-        state["content"],
-        _endpoint="create_announcement",
-    )
 
-    if success:
-        await gannounce_cmd.finish(format_success("公告已发布"))
+    if sub == "set":
+        success, _, error = await call_authorized(bot, event, action, state["group_id"],
+            client.create_group_announcement,
+            state["group_id"], state["title"], state["content"])
+        msg = format_success("公告已替换") if success else format_error(error or "发布公告失败")
     else:
-        await gannounce_cmd.finish(format_error(error or "发布公告失败"))
-
-
-# ── gdelannounce ──
-
-gdelannounce_cmd = on_command("gdelannounce", priority=5, block=True)
-
-
-@gdelannounce_cmd.handle()
-async def handle_gdelannounce_pre(bot: Bot, event: MessageEvent, state: T_State,
-                                  args: Message = CommandArg()):
-    gdelannounce_cmd = ProtectedMatcher(globals()["gdelannounce_cmd"], bot, event, "gdelannounce")
-    group_id, text = await select_target(bot, event, gdelannounce_cmd, "gdelannounce", args.extract_plain_text().strip())
-    gdelannounce_cmd.target = group_id
-    parts = text.split()
-
-    
-    if len(parts) < 1:
-        await gdelannounce_cmd.finish(format_error(
-            "参数不足",
-            "用法: #gdelannounce <公告ID>",
-        ))
-
-    state["group_id"] = group_id
-    state["announcement_id"] = parts[0]
-    await gdelannounce_cmd.send(f"目标 VRChat 群：{group_id}")
-
-
-@gdelannounce_cmd.got("confirm",
-                      prompt="⚠️ 确认删除此公告？回复 'yes' 确认，其他任意键取消")
-async def handle_gdelannounce_confirm(bot: Bot, event: MessageEvent, state: T_State,
-                                      confirm: str = ArgPlainText()):
-    gdelannounce_cmd = ProtectedMatcher(globals()["gdelannounce_cmd"], bot, event, "gdelannounce")
-    gdelannounce_cmd.target = state["group_id"]
-    if confirm.strip().lower() != "yes":
-        await gdelannounce_cmd.finish("操作已取消")
-
-    allowed, error_msg = await authorize(bot, event, "gdelannounce", expected_group_id=state["group_id"])
-    if not allowed:
-        await gdelannounce_cmd.finish(error_msg)
-
-    await require_auth(gdelannounce_cmd)
-
-    client = get_vrc_client()
-    success, data, error = await call_authorized(bot, event, "gdelannounce", state["group_id"],
-        client.delete_group_announcement,
-        state["group_id"],
-        state["announcement_id"],
-        _endpoint="delete_announcement",
-    )
-
-    if success:
-        await gdelannounce_cmd.finish(format_success("公告已删除"))
-    else:
-        await gdelannounce_cmd.finish(format_error(error or "删除公告失败"))
+        success, _, error = await call_authorized(bot, event, action, state["group_id"],
+            client.delete_group_announcement, state["group_id"])
+        msg = format_success("公告已删除") if success else format_error(error or "删除公告失败")
+    await matcher.finish(msg)
 
 
 # ── gaudit ──
@@ -573,6 +584,13 @@ _INSTANCE_403_HINT = (
     "请确认 bot 账号已在房内、且该实例由本群创建。"
 )
 
+_IANNOUNCE_USAGE = (
+    "用法: #iannounce [群目标] <实例标识> <内容>\n"
+    "  实例标识取自 #instances 输出里的「实例 ...」一行，形如\n"
+    "  wrld_xxx:12345~region(jp)\n"
+    "  内容整段作为公告，首行即标题；需要正文换行时直接换行继续写。"
+)
+
 
 @iannounce_cmd.handle()
 async def handle_iannounce(bot: Bot, event: MessageEvent, state: T_State,
@@ -582,37 +600,32 @@ async def handle_iannounce(bot: Bot, event: MessageEvent, state: T_State,
     iannounce_cmd.target = group_id
     parts = text.split(maxsplit=1)
     if len(parts) < 2:
-        await iannounce_cmd.finish(format_error(
-            "参数不足",
-            "用法: #iannounce <worldId:instanceId> <标题>\n<内容>\n"
-            "目标实例取自 #instances 输出里的 location 字段",
-        ))
+        await iannounce_cmd.finish(format_error("参数不足", _IANNOUNCE_USAGE))
     location, body = parts[0], parts[1]
     # 只接受已经拼好的 worldId:instanceId；不猜分隔符位置。
     if ":" not in location:
-        await iannounce_cmd.finish(format_error(
-            "实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+        await iannounce_cmd.finish(format_error("实例标识格式无效", _IANNOUNCE_USAGE))
     world_id, instance_id = location.split(":", 1)
     if not world_id.startswith("wrld_") or not instance_id:
-        await iannounce_cmd.finish(format_error(
-            "实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))
+        await iannounce_cmd.finish(format_error("实例标识格式无效", _IANNOUNCE_USAGE))
     lines = body.split("\n", 1)
     title = lines[0].strip()
+    # 规范的 message 是必填；未写正文时与标题同文，不必强迫用户抄两遍。
     message = lines[1].strip() if len(lines) > 1 else ""
     if not title:
-        await iannounce_cmd.finish(format_error("请提供公告标题"))
+        await iannounce_cmd.finish(format_error("公告内容为空", _IANNOUNCE_USAGE))
     if not message:
-        # 规范里 message 是必填，但允许与标题同屏，不强制换行。
         message = title
     if len(title) > 8000 or len(message) > 8000:
-        await iannounce_cmd.finish(format_error("标题或内容过长"))
+        await iannounce_cmd.finish(format_error("公告内容过长"))
     state["world_id"] = world_id
     state["instance_id"] = instance_id
     state["title"] = title
     state["message"] = message
-    await iannounce_cmd.send(
-        f"目标 VRChat 群：{group_id}\n实例：{location}\n标题：{title}\n内容：{message}"
-    )
+    preview = f"目标 VRChat 群：{group_id}\n实例：{location}\n标题：{title}"
+    if message != title:
+        preview += f"\n内容：{message}"
+    await iannounce_cmd.send(preview)
 
 
 @iannounce_cmd.got("confirm",
@@ -642,59 +655,29 @@ async def handle_iannounce_confirm(bot: Bot, event: MessageEvent, state: T_State
         await iannounce_cmd.finish(format_error(error or "房内公告未发送"))
 
 
-# ── 群帖（posts） ──
+# ── gposts（群帖） ──
 # 官方规范明确指出 createGroupAnnouncement 会清空原有公告，正统做法是用 posts。
-# 群帖的 id 是 notificationId（not_ 前缀），与群公告不是同一套标识。
+# 群帖有多条，所以按 not_ 前缀的通知 ID 定位；每个子命令独立鉴权。
 
 gposts_cmd = on_command("gposts", priority=5, block=True)
 
-
-@gposts_cmd.handle()
-async def handle_gposts(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
-    gposts_cmd = ProtectedMatcher(globals()["gposts_cmd"], bot, event, "gposts")
-    group_id, text = await select_target(bot, event, gposts_cmd, "gposts", args.extract_plain_text().strip())
-    gposts_cmd.target = group_id
-    try:
-        page, contains, options = parse_page_options(text)
-    except ValueError as error:
-        await gposts_cmd.finish(str(error))
-        return
-    public_only = None
-    if "public_only=" in text:
-        public_only = "public_only=true" in text
-        options["public_only"] = public_only
-    await require_auth(gposts_cmd)
-    success, data, error = await call_authorized(bot, event, "gposts", group_id,
-        get_vrc_client().get_group_posts, group_id, n=20, offset=(page-1)*20,
-        **({"public_only": public_only} if public_only is not None else {}))
-    if not success:
-        await gposts_cmd.finish(format_error(error or "获取群帖失败"))
-        return
-    if not data:
-        await gposts_cmd.finish("该群当前没有帖子。")
-        return
-    view = page_view(data, page, 20, contains=contains, scope="远端帖子当前页")
-    msg = f"群帖，第{page}页\n"
-    for post in view.items:
-        visibility = "公开" if post.visibility == "public" else "群内"
-        msg += f"• {post.title}（{visibility}）\n  {post.id}\n"
-        if post.createdAt:
-            msg += f"  {post.createdAt}\n"
-    msg += page_footer(view, "gposts", group_id, contains, options)
-    await send_long_message(gposts_cmd, msg)
+_GPOSTS_USAGE = (
+    "用法: #gposts [群目标] <子命令>\n"
+    "  list [页] [public_only=true] [contains=...]   列出群帖\n"
+    "  add  [public] [notify] [role=grol_x] <标题>\\n<正文>    发布\n"
+    "  edit <帖子ID> <标题>\\n<正文>                    整篇覆盖\n"
+    "  del  <帖子ID>                                   删除\n"
+    "说明：edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"
+)
 
 
-gpost_cmd = on_command("gpost", priority=5, block=True)
+def _post_scope(visibility):
+    return "公开可见" if visibility == "public" else "仅群内"
 
 
-@gpost_cmd.handle()
-async def handle_gpost_pre(bot: Bot, event: MessageEvent, state: T_State,
-                           args: Message = CommandArg()):
-    gpost_cmd = ProtectedMatcher(globals()["gpost_cmd"], bot, event, "gpost")
-    group_id, text = await select_target(bot, event, gpost_cmd, "gpost", args.extract_plain_text().strip())
-    gpost_cmd.target = group_id
-    # 可选修饰：public / notify / role=grol_xxx
-    visibility, notify, role_ids, rest = "group", False, [], []
+def _take_post_options(text, *, allow_page):
+    """摘出 public / notify / role= / 页码，剩下的是正文。"""
+    visibility, notify, role_ids, page, rest = "group", False, [], 1, []
     for token in text.split():
         if token == "public":
             visibility = "public"
@@ -702,140 +685,154 @@ async def handle_gpost_pre(bot: Bot, event: MessageEvent, state: T_State,
             notify = True
         elif token.startswith("role=") and token[5:]:
             role_ids.append(token[5:])
+        elif allow_page and token.isascii() and token.isdecimal():
+            page = int(token)
         else:
             rest.append(token)
-    lines = "\n".join(rest).split("\n", 1)
-    title = lines[0].strip()
-    body = lines[1].strip() if len(lines) > 1 else ""
-    if not title:
-        await gpost_cmd.finish(format_error(
-            "请提供帖子标题",
-            "用法: #gpost [群目标] [public] [notify] [role=grol_x] <标题>\n<内容>"))
-    if not body:
-        await gpost_cmd.finish(format_error("请提供帖子正文（标题后换行）"))
-    state.update(group_id=group_id, title=title, text=body,
-                 visibility=visibility, notify=notify, role_ids=role_ids)
-    state["confirmation_proof"] = prepare_confirmation(
-        bot, event, "gpost", group_id, "create_group_post",
-        group_id, title, body, visibility, notify, role_ids)
-    scope = "全群成员" if visibility == "group" else "公开可见"
-    await gpost_cmd.send(
-        f"目标 VRChat 群：{group_id}\n可见范围：{scope}\n"
-        f"{'发送成员通知' if notify else '不发送通知'}\n标题：{title}\n内容：{body}"
-    )
+    return visibility, notify, role_ids, page, " ".join(rest)
 
 
-@gpost_cmd.got("confirm",
-               prompt="⚠️ 将在群组主页发布此帖子。回复 'yes' 确认，其他任意键取消")
-async def handle_gpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
-                               confirm: str = ArgPlainText()):
-    gpost_cmd = ProtectedMatcher(globals()["gpost_cmd"], bot, event, "gpost")
-    gpost_cmd.target = state["group_id"]
-    if confirm.strip().lower() != "yes":
-        await gpost_cmd.finish("操作已取消")
-    allowed, error_msg = await authorize(bot, event, "gpost", expected_group_id=state["group_id"])
-    if not allowed:
-        await gpost_cmd.finish(error_msg)
-    await require_auth(gpost_cmd)
-    success, post, error = await call_authorized(bot, event, "gpost", state["group_id"],
-        get_vrc_client().create_group_post,
-        state["group_id"], state["title"], state["text"], state["visibility"],
-        state["notify"], state["role_ids"],
-        _confirmation=state.get("confirmation_proof"))
-    if success and post:
-        await gpost_cmd.finish(format_success(f"帖子已发布：{post.title}\n{post.id}"))
-    else:
-        await gpost_cmd.finish(format_error(error or "发帖失败"))
+@gposts_cmd.handle()
+async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
+                        args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["gposts_cmd"], bot, event, "gposts")
+    text = args.extract_plain_text().strip()
+    selector, remainder = split_target(text)
+    head = remainder.split(maxsplit=1)
+    sub = (head[0].lower() if head else "") or "list"
+    tail = head[1] if len(head) > 1 else ""
+    if sub not in {"list", "add", "edit", "del"}:
+        await matcher.finish(format_error("未知子命令", _GPOSTS_USAGE))
 
+    action = {"list": "gposts", "add": "gpost", "edit": "gpost_edit", "del": "gpost_del"}[sub]
+    matcher.action = action
+    prefix = (selector + " ") if selector else ""
 
-geditpost_cmd = on_command("geditpost", priority=5, block=True)
+    # ── list ──
+    if sub == "list":
+        group_id, _ = await select_target(bot, event, matcher, "gposts", selector or "")
+        matcher.target = group_id
+        try:
+            page, contains, options = parse_page_options(tail)
+        except ValueError as error:
+            await matcher.finish(str(error))
+        public_only = None
+        if "public_only=" in tail:
+            public_only = "public_only=true" in tail
+            options["public_only"] = public_only
+        success, data, error = await call_authorized(bot, event, "gposts", group_id,
+            get_vrc_client().get_group_posts, group_id, n=20, offset=(page-1)*20,
+            **({"public_only": public_only} if public_only is not None else {}))
+        if not success:
+            await matcher.finish(format_error(error or "获取群帖失败"))
+        if not data:
+            await matcher.finish(f"群 {group_id} 当前没有帖子。\n发布：#gposts add <标题>\\n<正文>")
+        view = page_view(data, page, 20, contains=contains, scope="远端帖子当前页")
+        msg = f"群 {group_id} 的帖子，第{page}页\n"
+        for post in view.items:
+            msg += f"• {post.title}（{_post_scope(post.visibility)}）\n  {post.id}\n"
+            if post.createdAt:
+                msg += f"  {post.createdAt}\n"
+        msg += page_footer(view, "gposts", group_id, contains, options)
+        msg += "\n改：#gposts edit <帖子ID> <标题>\\n<正文>　删：#gposts del <帖子ID>"
+        await send_long_message(matcher, msg)
+        return
 
+    # ── add ──
+    if sub == "add":
+        visibility, notify, role_ids, _, body = _take_post_options(tail, allow_page=False)
+        group_id, _ = await select_target(bot, event, matcher, "gpost", selector or "")
+        matcher.target = group_id
+        parts = body.split("\n", 1)
+        title = parts[0].strip()
+        content = parts[1].strip() if len(parts) > 1 else ""
+        if not title:
+            await matcher.finish(format_error("请提供帖子标题", _GPOSTS_USAGE))
+        if not content:
+            await matcher.finish(format_error("请提供帖子正文（标题后换行）", _GPOSTS_USAGE))
+        state.update(group_id=group_id, sub=sub, title=title, text=content,
+                     visibility=visibility, notify=notify, role_ids=role_ids)
+        state["confirmation_proof"] = prepare_confirmation(
+            bot, event, "gpost", group_id, "create_group_post",
+            group_id, title, content, visibility, notify, role_ids)
+        await matcher.send(
+            f"目标 VRChat 群：{group_id}\n可见范围：{_post_scope(visibility)}\n"
+            f"{'发送成员通知' if notify else '不发送通知'}\n标题：{title}\n内容：{content}")
+        return
 
-@geditpost_cmd.handle()
-async def handle_geditpost_pre(bot: Bot, event: MessageEvent, state: T_State,
-                               args: Message = CommandArg()):
-    geditpost_cmd = ProtectedMatcher(globals()["geditpost_cmd"], bot, event, "gpost_edit")
-    group_id, text = await select_target(bot, event, geditpost_cmd, "gpost_edit", args.extract_plain_text().strip())
-    geditpost_cmd.target = group_id
-    parts = text.split(maxsplit=1)
-    if len(parts) < 2:
-        await geditpost_cmd.finish(format_error(
-            "参数不足", "用法: #geditpost [群目标] <帖子ID> <标题>\n<内容>"))
-    post_id, rest = parts[0], parts[1]
+    # ── edit / del ──
+    parts = tail.split(maxsplit=1)
+    if not parts:
+        await matcher.finish(format_error("请提供帖子 ID", _GPOSTS_USAGE))
+    post_id = parts[0]
     if not post_id.startswith("not_"):
-        await geditpost_cmd.finish(format_error("帖子 ID 格式无效", "应以 not_ 开头，取自 #gposts"))
-    lines = rest.split("\n", 1)
+        await matcher.finish(format_error("帖子 ID 应以 not_ 开头", "取自 #gposts list"))
+    group_id, _ = await select_target(bot, event, matcher, action, selector or "")
+    matcher.target = group_id
+    state.update(group_id=group_id, sub=sub, post_id=post_id)
+
+    if sub == "del":
+        state["confirmation_proof"] = prepare_confirmation(
+            bot, event, "gpost_del", group_id, "delete_group_post", group_id, post_id)
+        await matcher.send(f"目标 VRChat 群：{group_id}\n将删除帖子：{post_id}")
+        return
+
+    visibility, notify, role_ids, _, body = _take_post_options(
+        parts[1] if len(parts) > 1 else "", allow_page=False)
+    lines = body.split("\n", 1)
     title = lines[0].strip()
-    body = lines[1].strip() if len(lines) > 1 else ""
-    if not title or not body:
-        await geditpost_cmd.finish(format_error("标题与正文都不能为空",
-                                                "update 接口要求四个字段齐全，无法只改其一"))
-    state.update(group_id=group_id, post_id=post_id, title=title, text=body)
+    content = lines[1].strip() if len(lines) > 1 else ""
+    if not title or not content:
+        await matcher.finish(format_error(
+            "标题与正文都不能为空",
+            "update 接口复用创建 schema，四个字段必填，无法只改其一。"))
+    state.update(title=title, text=content, visibility=visibility,
+                 notify=notify, role_ids=role_ids)
     state["confirmation_proof"] = prepare_confirmation(
         bot, event, "gpost_edit", group_id, "update_group_post",
-        group_id, post_id, title, body, "group", False, [])
-    await geditpost_cmd.send(
-        f"目标 VRChat 群：{group_id}\n帖子：{post_id}\n标题：{title}\n内容：{body}")
+        group_id, post_id, title, content, visibility, notify, role_ids)
+    await matcher.send(
+        f"目标 VRChat 群：{group_id}\n帖子：{post_id}\n"
+        f"可见范围：{_post_scope(visibility)}\n标题：{title}\n内容：{content}")
 
 
-@geditpost_cmd.got("confirm",
-                   prompt="⚠️ 将覆盖该帖子内容。回复 'yes' 确认，其他任意键取消")
-async def handle_geditpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
-                                   confirm: str = ArgPlainText()):
-    geditpost_cmd = ProtectedMatcher(globals()["geditpost_cmd"], bot, event, "gpost_edit")
-    geditpost_cmd.target = state["group_id"]
+@gposts_cmd.got("confirm")
+async def handle_gposts_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                confirm: str = ArgPlainText()):
+    sub = state.get("sub")
+    action = {"add": "gpost", "edit": "gpost_edit", "del": "gpost_del"}.get(sub)
+    matcher = ProtectedMatcher(globals()["gposts_cmd"], bot, event, action or "gposts")
+    matcher.target = state.get("group_id")
     if confirm.strip().lower() != "yes":
-        await geditpost_cmd.finish("操作已取消")
-    allowed, error_msg = await authorize(bot, event, "gpost_edit", expected_group_id=state["group_id"])
+        await matcher.finish("操作已取消")
+    if action is None:
+        await matcher.finish("操作已失效，请重新发起")
+
+    allowed, error_msg = await authorize(bot, event, action,
+                                         expected_group_id=state["group_id"])
     if not allowed:
-        await geditpost_cmd.finish(error_msg)
-    await require_auth(geditpost_cmd)
-    success, post, error = await call_authorized(bot, event, "gpost_edit", state["group_id"],
-        get_vrc_client().update_group_post,
-        state["group_id"], state["post_id"], state["title"], state["text"],
-        "group", False, [],
-        _confirmation=state.get("confirmation_proof"))
-    if success and post:
-        await geditpost_cmd.finish(format_success(f"帖子已更新：{post.title}"))
+        await matcher.finish(error_msg)
+    await require_auth(matcher)
+    client, proof = get_vrc_client(), state.get("confirmation_proof")
+
+    if sub == "add":
+        success, post, error = await call_authorized(bot, event, action, state["group_id"],
+            client.create_group_post,
+            state["group_id"], state["title"], state["text"], state["visibility"],
+            state["notify"], state["role_ids"], _confirmation=proof)
+        msg = (format_success(f"帖子已发布：{post.title}\n{post.id}")
+               if success and post else format_error(error or "发帖失败"))
+    elif sub == "edit":
+        success, post, error = await call_authorized(bot, event, action, state["group_id"],
+            client.update_group_post,
+            state["group_id"], state["post_id"], state["title"], state["text"],
+            state["visibility"], state["notify"], state["role_ids"], _confirmation=proof)
+        msg = (format_success(f"帖子已更新：{post.title}")
+               if success and post else format_error(error or "编辑失败"))
     else:
-        await geditpost_cmd.finish(format_error(error or "编辑失败"))
-
-
-gdelpost_cmd = on_command("gdelpost", priority=5, block=True)
-
-
-@gdelpost_cmd.handle()
-async def handle_gdelpost_pre(bot: Bot, event: MessageEvent, state: T_State,
-                              args: Message = CommandArg()):
-    gdelpost_cmd = ProtectedMatcher(globals()["gdelpost_cmd"], bot, event, "gpost_del")
-    group_id, text = await select_target(bot, event, gdelpost_cmd, "gpost_del", args.extract_plain_text().strip())
-    gdelpost_cmd.target = group_id
-    post_id = text.strip()
-    if not post_id.startswith("not_"):
-        await gdelpost_cmd.finish(format_error("帖子 ID 格式无效", "应以 not_ 开头，取自 #gposts"))
-    state.update(group_id=group_id, post_id=post_id)
-    state["confirmation_proof"] = prepare_confirmation(
-        bot, event, "gpost_del", group_id, "delete_group_post", group_id, post_id)
-    await gdelpost_cmd.send(f"目标 VRChat 群：{group_id}\n将删除帖子：{post_id}")
-
-
-@gdelpost_cmd.got("confirm",
-                  prompt="⚠️ 删除不可恢复。回复 'yes' 确认，其他任意键取消")
-async def handle_gdelpost_confirm(bot: Bot, event: MessageEvent, state: T_State,
-                                  confirm: str = ArgPlainText()):
-    gdelpost_cmd = ProtectedMatcher(globals()["gdelpost_cmd"], bot, event, "gpost_del")
-    gdelpost_cmd.target = state["group_id"]
-    if confirm.strip().lower() != "yes":
-        await gdelpost_cmd.finish("操作已取消")
-    allowed, error_msg = await authorize(bot, event, "gpost_del", expected_group_id=state["group_id"])
-    if not allowed:
-        await gdelpost_cmd.finish(error_msg)
-    await require_auth(gdelpost_cmd)
-    success, data, error = await call_authorized(bot, event, "gpost_del", state["group_id"],
-        get_vrc_client().delete_group_post,
-        state["group_id"], state["post_id"],
-        _confirmation=state.get("confirmation_proof"))
-    if success:
-        await gdelpost_cmd.finish(format_success(f"帖子已删除：{state['post_id']}"))
-    else:
-        await gdelpost_cmd.finish(format_error(error or "删除失败"))
+        success, _, error = await call_authorized(bot, event, action, state["group_id"],
+            client.delete_group_post,
+            state["group_id"], state["post_id"], _confirmation=proof)
+        msg = (format_success(f"帖子已删除：{state['post_id']}")
+               if success else format_error(error or "删除失败"))
+    await matcher.finish(msg)

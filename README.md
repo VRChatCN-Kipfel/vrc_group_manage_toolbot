@@ -9,7 +9,7 @@
 | 模块 | 命令数 | 说明 |
 |------|--------|------|
 | 查询 | 4 | 用户位置、群实例、开房、关房 |
-| 群管理 | 21 | 成员/名单/搜索/角色/公告/群帖/审核/封禁/房内公告管理 |
+| 群管理 | 15 | 成员/名单/搜索/角色/公告/群帖/审核/封禁/房内公告；公告与群帖各自收成一个命令 + 子命令 |
 | 用户绑定 | 5 | QQ↔VRChat 账号绑定与查询 |
 | 群组绑定 | 1 | QQ 群与 VRChat 群组绑定管理 |
 | 系统 | 3 | 登录、两步验证、Cookie 直登 |
@@ -166,14 +166,16 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | 命令 | 用法 | 说明 |
 |------|------|------|
 | `#whereis <用户ID>` | `#whereis usr_xxx` | 查用户在线状态和位置 |
-| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset；每条附带实例短链、准入状态与限制标签 |
+| `#instances [目标] [页] [contains=...]` | 群聊可省略目标 | 单次响应本地10条分页，contains仅当前页，不发送远端n/offset；每条附带实例标识、短链、准入状态与限制标签 |
 | `#gcreate [目标] <世界ID> [access=members\|plus\|public] [region=us\|use\|eu\|jp] [18+] [queue] [role=grol_x] [name=房名]` | 群聊可省略目标 | 创建群实例；成功后自动取短链，并给出配套的 `#iannounce` 用法 |
-| `#gclose [目标] <worldId:instanceId> [hard] [at=<ISO时间>]` | 实例标识取自 `#instances` 的 location | 关闭实例；`hard` 立即踢人，`at=` 只设定关闭时间，两者互斥 |
+| `#gclose [目标] <实例标识> [hard] [at=<ISO时间>]` | 实例标识取自 `#instances` 的「实例 ...」一行 | 关闭实例；`hard` 立即踢人，`at=` 只设定关闭时间，两者互斥 |
 | `#whois @某人` | `#whois @QQ用户` | 查已绑定 QQ 用户的 VRChat 状态 |
 
 > `#instances [目标]` 支持grp_标识、`ABC.1234`短码、`https://vrc.group/ABC.1234`及`https://vrchat.com/home/group/grp_标识`。链接仅本地解析，不抓取用户URL。省略时使用来源群默认目标，私聊必须指定。短码查找需`vrc.group.lookup`且随后仍须业务节点；公开lookup策略需要运营者显式配置，未自动应用。
 >
 > 实例短链优先用 `shortName`，为空时回退到必有的 `secureName`。准入状态（可进/排队/已满/未知）只依据接口返回的 `hasCapacityForYou`、`queueEnabled`+`queueSize`、`full` 判断，**没有信号时报告“未知”，不猜成可进**。限制标签（18+/限模型等级/已排定关闭/已关闭）只描述限制，不表达是否进得去；`minimumAvatarPerformance` 为 `None` 表示不限制，不产出标签。`roleRestricted` 在社区规范中没有语义定义、且会缺失或为 null，**当前不展示**。
+
+每条实例会打印「实例 wrld_xxx:12345~region(jp)」这一行，它就是 `#gclose` 与 `#iannounce` 需要的**实例标识**，可直接复制。
 
 > **`#gcreate` 的两条硬约束**：`type` 固定为 `group`、`ownerId` 必须是群 ID，这两项都不来自用户输入，避免建出非群实例。`role=grol_x` 白名单**只在 `access=members` 下生效**（规范原文如此），对 `plus`/`public` 传入会被拒绝而不是静默忽略。建实例需要 bot 具备对应的 `group-instance-*-create` 权限，缺失时服务端返回 403，命令按“未执行”明确反馈，不记为结果未知。
 
@@ -218,18 +220,23 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 | `#grequests [目标] [页] [blocked=true/false] [contains=...]` | 默认20条远端当前页 | 远端blocked与本地contains分开；去重/超量标partial |
 | `#gaccept <用户ID>` | `#gaccept usr_xxx` | 批准**选定目标**的群组入群申请 |
 | `#greject <用户ID>` | `#greject usr_xxx` | 拒绝**选定目标**的群组入群申请 |
-| `#gannounce` | `#gannounce`<br>`标题`<br>`内容` | 替换选定群的当前公告，不是新增帖子；二次确认 |
-| `#gdelannounce <公告ID>` | 旧格式只提示未执行 | 按ID删除路径未获协议支持，不静默改为删除当前公告 |
+| `#gannounce [目标] list` | 默认子命令，可省略 | 查看当前公告（含标题、正文、更新时间） |
+| `#gannounce [目标] set <标题>`<br>`<正文>` | 标题后换行接正文 | **替换**当前公告；该接口只有一个公告位，二次确认 |
+| `#gannounce [目标] del` | — | 删除当前公告；先展示内容再确认 |
 | `#gaudit` | 直接发送 | 查看**选定目标**的群组审核日志（最近50条） |
+| `#gposts [目标] list [页] [public_only=true] [contains=...]` | 默认子命令，可省略 | 列出群帖，每条带 `not_` 开头的帖子 ID |
+| `#gposts [目标] add [public] [notify] [role=grol_x] <标题>`<br>`<正文>` | 标题后换行接正文 | 发布群帖；`group`/`public` 控制可见范围，二次确认 |
+| `#gposts [目标] edit <帖子ID> <标题>`<br>`<正文>` | 帖子ID 取自 `#gposts list` | 整篇覆盖；update 复用创建 schema，四个字段必填，无法只改其一 |
+| `#gposts [目标] del <帖子ID>` | 帖子ID 取自 `#gposts list` | 删除群帖（二次确认，不可恢复） |
+| `#iannounce [群目标] <实例标识> <公告内容>` | 实例标识取自 `#instances` 的「实例 ...」一行 | 向**房内**在场用户广播公告；首行即标题，与 `#gannounce` 的群公告不是同一接口 |
+
+> **命令形态**：公告与群帖都收成一个命令 + 子命令（`list`/`set`/`del`、`list`/`add`/`edit`/`del`），**每个子命令独立鉴权**。不做“先选后改”的会话态：NoneBot 给每条消息新建 `state`，跨命令不共享，硬造选中态只会引入 TTL、作用域、失效这些额外复杂度。
+>
+> **公告 vs 群帖**：公告**只有一个公告位**，`set` 是整体替换；需要多条内容请用 `#gposts`。标识也不同：公告是 `gpos_`，群帖是 `not_`。`#gannounce del` 不接受 ID——VRChat 的删除端点只清空当前那一条，不能定向删。
 
 > **`#grole` 的两条路径**：`add`/`remove` 改的是**某成员的角色归属**；`new`/`edit`/`del` 改的是**角色定义本身**。`perm=` 只接受规范里的 `group-*` 权限名，**不支持 `"*"` 通配**（那等于一次把群交出去）；拼错的值会直接拒绝而不是静默丢弃。删除前会读一次角色定义，`isManagementRole` 或 `defaultRole` 为真时拒绝执行，避免 bot 自己失权。`edit` 修改管理角色的权能集合同样会被拒绝。
-| `#iannounce <worldId:instanceId> <标题>`<br>`<内容>` | 实例标识取自 `#instances` 的 location | 向**房内**在场用户广播公告；与 `#gannounce` 的群公告不是同一接口 |
-| `#gposts [目标] [页] [public_only=true] [contains=...]` | 默认20条远端当前页 | 列出群帖；`public_only` 是远端筛选，`contains` 仅当前页 |
-| `#gpost [目标] [public] [notify] [role=grol_x] <标题>`<br>`<内容>` | 标题后换行接正文 | 发布群帖；`group`/`public` 控制可见范围，二次确认 |
-| `#geditpost [目标] <帖子ID> <标题>`<br>`<内容>` | 帖子ID 取自 `#gposts` | 整篇覆盖；update 复用创建 schema，四个字段必填，无法只改其一 |
-| `#gdelpost [目标] <帖子ID>` | 帖子ID 取自 `#gposts` | 删除群帖（二次确认，不可恢复） |
 
-> **群帖 vs 群公告**：规范明确指出 `createGroupAnnouncement` **会清空该群原有全部公告**，正统做法是 `posts`。两者标识也不同：群帖 ID 是 `not_` 前缀的通知 ID，群公告是另一套。`#gannounce` 保留但语义仍是“替换当前公告”，新内容请用 `#gpost`。
+> **为什么用 posts 而不是旧公告接口**：规范在 `createGroupAnnouncement` 上明确写着它会**清空该群原有全部公告**，并要求“改用 posts”。`#gannounce set` 仍走旧接口，只是为了保留“一个公告位”的既有语义；需要多条并存的内容请用 `#gposts`。
 
 > **`#iannounce` 的前提**：VRChat 要求调用者**本人必须在该实例内**，且目标必须是群实例。bot 是否在房内由部署者自行负责，插件不会自动进房；不满足时服务端返回 403，命令会明确说明这一原因，而不是笼统报失败。该端点响应在社区规范中标为 `Unknown`，因此只在 200 时确认“已受理”，不推断送达情况。
 

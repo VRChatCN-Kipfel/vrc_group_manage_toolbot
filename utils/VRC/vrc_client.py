@@ -17,6 +17,7 @@ from .vrc_config import VRCConfig
 from .vrc_models import (
     User, Instance, Group, World,
     GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry, GroupPost,
+    GroupAnnouncement,
 )
 
 
@@ -212,6 +213,11 @@ class VRCClient:
         return await self._request(
             "DELETE", f"/groups/{group_id}/posts/{post_id}",
         )
+
+    async def get_group_announcement(self, group_id: str) -> "GroupAnnouncement":
+        # 没有公告时返回空对象，不是 404；空对象的 is_empty 为 True。
+        response = await self._request("GET", f"/groups/{group_id}/announcement")
+        return GroupAnnouncement(**response)
 
     async def create_instance(self, group_id: str, world_id: str, group_access_type: str,
                               region: str, *, role_ids=None, age_gate=None,

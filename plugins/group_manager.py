@@ -107,6 +107,8 @@ async def handle_group_instances(bot: Bot, event: MessageEvent, args: Message = 
                                 msg += "   " + " · ".join(extra) + "\n"
                         else:
                             msg += f"   群内 {inst.userCount} 人\n"
+                        # #iannounce / #gclose 都要这个标识，必须显示出来。
+                        msg += f"   实例 {inst.location}\n"
                     else:
                         msg += f"   群内 {inst.userCount} 人\n"
                 if view.maybe_next:
@@ -240,10 +242,12 @@ async def handle_gcreate_confirm(bot: Bot, event: MessageEvent, state: T_State,
             link = short.link
     lines = [format_success("实例已创建"),
              f"世界：{instance.worldName or world_id}",
-             f"位置：{world_id}:{instance_id}"]
+             f"实例：{world_id}:{instance_id}"]
     if link:
         lines.append(f"链接：{link}")
-    lines.append("房内公告：#iannounce " + f"{world_id}:{instance_id} <标题>")
+    lines.append("")
+    lines.append("发房内公告（首行即标题）：")
+    lines.append(f"#iannounce {world_id}:{instance_id} 公告标题")
     await gcreate_cmd.finish("\n".join(lines))
 
 
@@ -268,7 +272,7 @@ async def handle_gclose_pre(bot: Bot, event: MessageEvent, state: T_State,
         await gclose_cmd.finish("用法: #gclose [群目标] <worldId:instanceId> [hard] [at=<ISO时间>]")
     tokens = remaining.split()
     if not tokens:
-        await gclose_cmd.finish("请提供实例标识（取自 #instances 输出的 location）")
+        await gclose_cmd.finish("请提供实例标识（取自 #instances 输出里的「实例 ...」一行）")
     location = tokens[0]
     if ":" not in location:
         await gclose_cmd.finish(format_error("实例标识格式无效", "需要形如 wrld_xxx:12345~region(jp)"))

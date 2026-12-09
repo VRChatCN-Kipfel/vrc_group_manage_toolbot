@@ -294,6 +294,34 @@ class GroupPost(BaseModel):
         extra = "allow"
 
 
+class GroupAnnouncement(BaseModel):
+    """群公告。
+
+    规范说明公告本身就以群帖形式存储，字段与 GroupPost 高度重叠；但 id 是
+    gpos_ 前缀，与群帖的 not_ 不是同一套。没有公告时接口返回**空对象**而非
+    404，因此除 id 外全部可空。
+    """
+    id: Optional[str] = None
+    groupId: Optional[str] = None
+    title: Optional[str] = None
+    text: Optional[str] = None
+    visibility: Optional[str] = None
+    roleIds: List[str] = []
+    authorId: Optional[str] = None
+    editorId: Optional[str] = None
+    imageId: Optional[str] = None
+    imageUrl: Optional[str] = None
+    createdAt: Optional[str] = None
+    updatedAt: Optional[str] = None
+
+    class Config:
+        extra = "allow"
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.id and not self.title and not self.text
+
+
 class JoinRequest(BaseModel):
     userId: str
     created_at: Optional[str] = None
