@@ -135,6 +135,49 @@ register_context_provider(VRCContextProvider())
 async def authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
                     expected_group_id: Optional[str] = None,
                     target_qq_group_id: Optional[str] = None) -> tuple[bool, str]:
+    """授权检查的公开入口，负责审计留痕。
+
+    **通过和拒绝都记录。** 只记拒绝是个错误假设——它假设攻击者一定会被
+    拦下。真正的风险恰恰是授权通过了：那才是造成影响的一步。只有拒绝
+    日志，事后无法区分「没人来过」和「有人来了并且成功了」。
+
+    记录内容：谁（QQ 用户/群）、对哪个 VRC 群、做了什么动作、判定结果、
+    若是拒绝则附原因。不含任何凭据。
+    """
+    allowed, message = await _authorize(bot, event, action_name,
+                                        target_group_id=target_group_id,
+                                        expected_group_id=expected_group_id,
+                                        target_qq_group_id=target_qq_group_id)
+    from .audit import audit_decision
+    target = target_group_id or expected_group_id
+    if target is None:
+        try:
+            target = resolve_target(event, None)
+        except Exception:
+            target = None
+    audit_decision(action_name, allowed=allowed,
+                   source=_source_label(event),
+                   target=target,
+                   qq_group=getattr(event, "group_id", None),
+                   reason=None if allowed else message)
+    return allowed, message
+
+
+def _source_label(event):
+    """把来源整理成 QQ 群/私聊 + 用户 ID，便于追查。"""
+    try:
+        group = getattr(event, "group_id", None)
+        user = getattr(event, "user_id", None)
+        if group is not None:
+            return f"qq_group:{group}/user:{user}"
+        return f"private:user:{user}"
+    except Exception:
+        return None
+
+
+async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[str] = None,
+                     expected_group_id: Optional[str] = None,
+                     target_qq_group_id: Optional[str] = None) -> tuple[bool, str]:
     """目标先解析，再交给 OBLP；不按本地名单或默认绑定裁决跨群授权。
 
     expected_group_id 保留旧调用参数兼容，含义是固定执行目标，不是当前绑定限制。

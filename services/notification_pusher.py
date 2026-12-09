@@ -24,6 +24,16 @@ def _log_error(message):
     logger.error(message)
 
 
+def _log_info(message):
+    from nonebot import logger
+    logger.info(message)
+
+
+def _log_debug(message):
+    from nonebot import logger
+    logger.debug(message)
+
+
 def _default_store():
     """延迟导入 group_config：它导入期依赖 localstore，会要求 NoneBot 已初始化。"""
     from .group_config import group_config_store
@@ -66,13 +76,24 @@ class NotificationPusher:
             await self._dispatch(event)
 
     async def _dispatch(self, event):
-        if getattr(event, "type", None) != "notification-v2":
+        event_type = getattr(event, "type", None)
+        if event_type != "notification-v2":
+            _log_debug(f"WS 事件 {event_type} 已忽略（非 notification-v2）")
             self.skipped += 1
             return
-        payload = self.extract(getattr(event, "payload", None))
+        raw_payload = getattr(event, "payload", None)
+        # DEBUG 打裁剪后的完整载荷：它是监听层按白名单过滤过的结构，
+        # 不含 receiverUserId / imageUrl / responses 等未登记字段。
+        # 直接打原始帧才是危险的，那也是我们禁用底层库日志的原因。
+        _log_debug(f"WS 事件 {event_type} 载荷 {raw_payload}")
+        payload = self.extract(raw_payload)
         if payload is None:
+            _log_debug(f"WS 事件 {event_type} 无可推送内容（类型或群 ID 缺失）")
             self.skipped += 1
             return
+        # INFO 只给定位所需：类型、群、标题。不发成员 ID 或发送者。
+        _log_info(f"收到通知 · {payload.label} · 群 {payload.group_id}"
+                  + (f" · {payload.lines[0]}" if payload.lines else ""))
         try:
             targets = self.store.get_by_vrc_group(payload.group_id)
         except Exception:
@@ -80,12 +101,14 @@ class NotificationPusher:
             self.skipped += 1
             return
         if not targets:
+            _log_debug(f"推送：群 {payload.group_id} 未绑定任何 QQ 群，已跳过")
             self.skipped += 1
             return
 
         bot = self.bot_provider()
         if bot is None:
             # 没有在线 bot 就跳过，不排队。
+            _log_debug("推送：当前没有在线 bot，已跳过")
             self.skipped += 1
             return
 
@@ -94,12 +117,14 @@ class NotificationPusher:
             config = self.store.get(qq_group)
             # 按通知类型逐个判断；未显式订阅的类型默认不发。
             if not config.is_notification_enabled(payload.kind):
+                _log_debug(f"推送：QQ 群 {qq_group} 未订阅 {payload.kind}，已跳过")
                 continue
             try:
                 await bot.send_group_msg(group_id=int(qq_group), message=message)
                 self.pushed += 1
+                _log_info(f"已推送 {payload.label} 到 QQ 群 {qq_group}")
             except Exception:
-                _log_error("推送：向 QQ 群发送失败，本条已跳过")
+                _log_error(f"推送：向 QQ 群 {qq_group} 发送失败，本条已跳过")
                 self.failed += 1
 
     async def close(self):

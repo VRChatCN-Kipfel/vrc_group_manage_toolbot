@@ -38,8 +38,16 @@ class AuthorizationTests(unittest.TestCase):
         lp.register_context_provider = self.providers.append
         package = ModuleType("services")
         package.__path__ = []
+        # audit 是纯函数模块，但授权层在运行时导入它；桩包下必须存在，
+        # 否则 ModuleNotFoundError。
+        audit = ModuleType("services.audit")
+        audit.audit = lambda *a, **k: None
+        audit.audit_decision = lambda *a, **k: None
+        audit.audit_ws_drop = lambda *a, **k: None
+        audit.audit_session = lambda *a, **k: None
         modules = {"nonebot": fake_nb, "nonebot.adapters.onebot.v11": adapter,
-                   "nonebot_plugin_onebot_luckperms": lp, "services": package}
+                   "nonebot_plugin_onebot_luckperms": lp, "services": package,
+                   "services.audit": audit}
         self.patch = patch.dict(sys.modules, modules)
         self.patch.start()
         self.addCleanup(self.patch.stop)

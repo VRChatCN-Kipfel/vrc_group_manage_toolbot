@@ -687,7 +687,16 @@ class VRCCore:
             self.events.put_nowait(event)
             return True
         except asyncio.QueueFull:
+            # 邮箱满意味着这段事件流出现缺口，必须留痕而不是只加计数。
             self.event_gap += 1
+            try:
+                from .audit import audit_ws_drop
+            except ImportError:
+                # 测试中本模块可能被当作顶层模块加载，没有父包。
+                pass
+            else:
+                audit_ws_drop("core_mailbox_full", event_type=event.type,
+                              detail=f"累计缺口 {self.event_gap}")
             return False
 
     async def next_ws_event(self):

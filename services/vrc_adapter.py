@@ -447,6 +447,7 @@ async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
     client = get_vrc_client()
     if callable(operation):
         if getattr(operation, "__self__", None) is not client:
+            _log_rejected(action, action, target, "invalid_input", "operation 不属于当前 client", _source_label(event))
             return False, None, "invalid_input"
         name = operation.__name__
     else:
@@ -455,8 +456,12 @@ async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
     if name == "delete_group_announcement":
         # Legacy ID-specific DELETE route is not in community specification;
         # never silently turn it into deletion of a different current announcement.
+        _log_rejected(action, name, target, "unsupported_endpoint",
+                      "旧按ID删除公告接口未获协议支持", _source_label(event))
         return False, None, "旧按ID删除公告接口未获协议支持，未执行删除"
-    if name not in PARAMS or len(args) > len(PARAMS[name]): return False, None, "invalid_input"
+    if name not in PARAMS or len(args) > len(PARAMS[name]):
+        _log_rejected(action, name, target, "invalid_input", "参数数量不匹配", _source_label(event))
+        return False, None, "invalid_input"
     params = dict(zip(PARAMS[name], args))
     params.update({k: v for k, v in kwargs.items() if not k.startswith("_")})
     request = CoreRequest(core.source(bot, event), action.lower() + "__" + name, target, params)
@@ -468,12 +473,63 @@ async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
                 proof.request.canonical_target != target or
                 core._digest(proof.request) != core._digest(request) or
                 proof.request.deadline <= core.clock()):
+            # 写操作被拦：要么没确认，要么确认后目标变了/过期了。
+            # 这是审计重点——需要区分「用户没确认」与「确认后被篡改」。
+            _log_rejected(action, name, target, "confirmation_invalid",
+                          "交互确认缺失、变化或过期", _source_label(event))
             return False, None, "交互确认缺失、变化或过期，操作未执行"
         request = replace(request, deadline=proof.request.deadline, confirmation=proof.token)
     result = await core.execute(request)
+    source = _source_label(event)
     if result.status == "succeeded" and result.delivery_status == "allowed":
+        _log_operation(action, name, target, result, ok=True, source=source)
         return True, result.data, None
+    _log_operation(action, name, target, result, ok=False, source=source)
     return False, None, core_error(result)
+
+
+def _log_rejected(action, operation_name, target, code, reason, source=None):
+    """记录一次「根本没发出去」的拒绝。
+
+    这类拒绝不经过 Core，因此不会出现在 _log_operation 里。它们恰恰是
+    审计最关心的：确认失效、参数错误、调用非法——都意味着有请求被拦下。
+    """
+    from nonebot import logger
+    logger.warning(
+        f"AUDIT REJECTED action={action} operation={operation_name} "
+        f"target={target or '-'} source={source or '-'} code={code} reason={reason}")
+
+
+def _log_operation(action, operation_name, target, result, *, ok, source=None):
+    """统一记录一次操作的结果。
+
+    所有改变远端状态的路径都经过 call_vrc，因此这里一处埋点即可覆盖全部
+    命令，不必在 17 个 handler 里各写一遍。
+
+    这是**审计**日志，不是调试日志：目标 ID 与来源用户都完整记录，
+    否则出事时无法追查到具体对象和人。token/cookie 一类凭据永不出现。
+    """
+    from nonebot import logger
+    who = f" source={source}" if source else ""
+    detail = (f"action={action} operation={operation_name} "
+              f"target={target or '-'}{who} status={result.status}")
+    if ok:
+        logger.info(f"AUDIT OK {detail}")
+        return
+    # 失败要能看出卡在哪一步：执行态、投递态、错误码。
+    logger.warning(
+        f"AUDIT FAILED {detail} delivery={result.delivery_status} "
+        f"evidence={result.execution_evidence} code={result.safe_error_code or '-'}")
+
+
+def _source_label(event):
+    """来源标识：QQ 群/私聊 + 用户 ID，审计需要知道是谁发起的。"""
+    try:
+        group = getattr(event, "group_id", None)
+        user = getattr(event, "user_id", None)
+        return f"qq_group:{group}/user:{user}" if group is not None else f"private:user:{user}"
+    except Exception:
+        return None
 
 
 async def close_vrc_core():

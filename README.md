@@ -379,6 +379,64 @@ nonebot-plugin-localstore 决定（`data/vrc_toolbot/` 下有 `bindings.json`、
 
 停止先WS，再Core及最终发送，最后HTTP；socket关闭失败可本地abort，仍未释放则保留资源并传播安全错误，允许幂等重试。ping/pong仅核对库配置，未真实连接或验收服务事件。详见 [功能分支交付说明](<docs/VRC_FEATURE_DELIVERY.md>)。
 
+## 日志与审计
+
+这个 bot 面向公开部署，日志的首要目的是**审计**而不是调试：出问题时需要能回答「谁、何时、对哪个群、做了什么、结果如何」。
+
+### 一条核心原则：通过与拒绝都记
+
+只记录拒绝是个错误假设——它假设攻击者一定会被拦下。真正的风险恰恰是**授权通过了**：那才是造成影响的一步。若只有拒绝日志，事后无法区分「没人来过」和「有人来了并且成功了」。同理，操作成功也必须留痕，否则无法重建「谁在什么时候改了什么」。
+
+### 授权判定
+
+`authorize` 在统一出口记录每一次判定，不区分结果：
+
+```
+INFO     AUDIT AUTH ALLOW action=gkick source=qq_group:123456/user:789 target=grp_71a7ff59-... qq_group=123456
+WARNING  AUDIT AUTH DENY  action=gban source=qq_group:123456/user:999 target=grp_71a7ff59-... qq_group=123456 reason=❌ 缺少权限节点：vrc.group.ban
+```
+
+内部有十几个拒绝分支，逐个加日志既啰嗦又易漏，因此在出口统一记录。来源（QQ 群 + 用户 ID）与目标（VRC 群）都**完整记录不截断**——审计的意义就是定位到具体对象和人。
+
+### 操作结果
+
+所有改远端状态的调用都经过 `vrc_adapter.call_vrc`，一处埋点覆盖全部命令：
+
+```
+INFO     AUDIT OK     action=gkick operation=kick_user_from_group target=grp_... source=... status=succeeded
+WARNING  AUDIT FAILED action=gban operation=ban_user_from_group target=grp_... source=... status=failed delivery=blocked evidence=not_sent code=AuthBlocked
+```
+
+失败行带**投递态 / 执行证据 / 错误码**——这三者是区分「确定没执行」与「结果未知」的依据。
+
+**不经过 Core 的拒绝**同样留痕（`AUDIT REJECTED`）：确认失效、参数数量不符、调用非法。这类最值得关注——确认失效意味着有写操作在「已预览但被篡改或过期」的情况下被拦下。
+
+### 会话与事件
+
+| 事件 | 记录 |
+|---|---|
+| `SESSION ws_auth_blocked` | 凭证被服务端拒绝，等待换代 |
+| `SESSION ws_rate_paused` | 退避超出本地预算，暂停至换代 |
+| `WS_DROP <reason>` | 丢弃原因细分：`frame_too_large_or_not_text` / `type_not_allowed` / `content_not_object` / `notification_without_group` / `core_rejected` / `core_mailbox_full` |
+
+丢弃意味着「事件到了但我们没处理」，必须能统计与追查，否则出问题时无法判断是没收到还是被自己丢掉了。
+
+### 推送
+
+| 级别 | 内容 |
+|---|---|
+| DEBUG | 忽略的事件类型、监听层**裁剪后**的载荷、跳过原因（未绑定 / 未订阅 / 无在线 bot） |
+| INFO | `收到通知 · 群公告 · 群 grp_xxx · 首个展示行`；推送成功 |
+| WARNING/ERROR | 读绑定失败、发送失败 |
+
+### 脱敏
+
+- **auth token / cookie / 密码：任何级别都不记录。** WS 的 URL 带 token，任何日志都不引用它——底层库日志正是因此被禁用（`vrc_ws._WIRE_LOG`）。
+- **完整事件体**含 `receiverUserId` / `senderUserId` / `imageUrl` / `responses`。我们对事件做了两道字段裁剪，DEBUG 打的是**裁剪后**的结构，不是原始帧。
+- 通知正文只记标题；正文与安全无关且可能很长。
+
+`test_logging.py` 静态扫描所有日志语句，出现敏感字段名即失败，并断言 WS 日志不引用 `url`。
+
 ## 速率限制
 
 现有OneBot远端业务调用统一经过有界Core；认证候选流程仍由AuthSession独立管理。Core默认总pending32、同来源4、单worker，在途最多1；满载立即拒绝，不无限排队。业务发送间隔默认1.5秒、单尝试30秒、请求期限最多120秒，均为本地预算，不是VRChat额度保证。
