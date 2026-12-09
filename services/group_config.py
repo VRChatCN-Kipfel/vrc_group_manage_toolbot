@@ -24,7 +24,7 @@ COMMAND_DEFAULTS = {
         "gdelannounce": False, "gaudit": False,
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,
-        "gcal": True,
+        "gcal": True, "gcal_add": False, "gcal_edit": False, "gcal_del": False,
         "gcreate": False, "gclose": False,
         "welcome": True, "welcome_set": True,
     }.items()

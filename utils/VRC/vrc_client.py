@@ -236,6 +236,50 @@ class VRCClient:
         response = await self._request("GET", f"/calendar/{group_id}/{event_id}")
         return CalendarEvent(**response)
 
+    async def create_group_calendar_event(self, group_id: str, title: str, description: str,
+                                          category: str, access_type: str, starts_at: str,
+                                          ends_at: str, *, send_notification=False,
+                                          role_ids=None, platforms=None,
+                                          languages=None, tags=None) -> "CalendarEvent":
+        # isDraft 默认 true，不显式传 false 就会建出草稿，群日历上看不到。
+        body = {"title": title, "description": description, "category": category,
+                "accessType": access_type, "startsAt": starts_at, "endsAt": ends_at,
+                "sendCreationNotification": send_notification, "isDraft": False}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if platforms:
+            body["platforms"] = list(platforms)
+        if languages:
+            body["languages"] = list(languages)
+        if tags:
+            body["tags"] = list(tags)
+        response = await self._request("POST", f"/calendar/{group_id}/event", json=body)
+        return CalendarEvent(**response)
+
+    async def update_group_calendar_event(self, group_id: str, event_id: str, title: str,
+                                          description: str, category: str, access_type: str,
+                                          starts_at: str, ends_at: str, *,
+                                          send_notification=False, role_ids=None,
+                                          platforms=None, languages=None,
+                                          tags=None) -> "CalendarEvent":
+        body = {"title": title, "description": description, "category": category,
+                "accessType": access_type, "startsAt": starts_at, "endsAt": ends_at,
+                "sendCreationNotification": send_notification, "isDraft": False}
+        if role_ids:
+            body["roleIds"] = list(role_ids)
+        if platforms:
+            body["platforms"] = list(platforms)
+        if languages:
+            body["languages"] = list(languages)
+        if tags:
+            body["tags"] = list(tags)
+        response = await self._request(
+            "PUT", f"/calendar/{group_id}/{event_id}/event", json=body)
+        return CalendarEvent(**response)
+
+    async def delete_group_calendar_event(self, group_id: str, event_id: str) -> dict:
+        return await self._request("DELETE", f"/calendar/{group_id}/{event_id}")
+
     async def create_instance(self, group_id: str, world_id: str, group_access_type: str,
                               region: str, *, role_ids=None, age_gate=None,
                               queue_enabled=None, display_name=None,

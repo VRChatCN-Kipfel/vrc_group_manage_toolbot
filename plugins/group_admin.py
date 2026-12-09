@@ -12,6 +12,7 @@ from ..services.group_target import resolve_group_target, split_target
 from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_success, format_error, send_long_message
 from ..services.help_view import CommandHelp, Subcommand, render_help, collect_allowed
 from ..services.global_config import global_config
+from ..services.event_time import parse_local_time, describe_span, TimeParseError
 
 
 async def render_command_help(spec, bot, event, target=None):
@@ -1035,9 +1036,18 @@ GCAL_HELP = CommandHelp(
         Subcommand("list", "gcal", "list [页] [after=<ISO时间>] [sort=startTime_ascending]",
                    "列出活动"),
         Subcommand("show", "gcal", "show <活动ID>", "查看单场活动详情"),
+        Subcommand("add", "gcal_add",
+                   "add <开始时间> <结束时间> [public] [notify] <标题>\\n<简介>",
+                   "创建活动"),
+        Subcommand("edit", "gcal_edit",
+                   "edit <活动ID> [public] [notify] <标题>\\n<简介>",
+                   "修改活动（时间不变）"),
+        Subcommand("del", "gcal_del", "del <活动ID>", "删除活动"),
     ),
     note=("说明：活动 ID 可用开头几位（至少 4 位），唯一命中才执行；"
-          "有歧义会列出候选让你补全。"),
+          "有歧义会列出候选让你补全。\n"
+          "时间按宿主本地时区解释，可写 2026-12-25 20:00 或 12-25 20:00。"
+          "创建的活动不是草稿，会直接出现在群日历上。"),
 )
 
 _GCAL_FETCH = 20
@@ -1102,6 +1112,15 @@ async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
             "未知子命令",
             await render_command_help(GCAL_HELP, bot, event, selector or None)))
 
+    action = {s.name: s.action for s in GCAL_HELP.subcommands}[sub]
+    matcher.action = action
+
+    # ── add / edit / del ──
+    if sub in {"add", "edit", "del"}:
+        await _handle_gcal_write(bot, event, state, matcher, sub, action,
+                                 selector or "", tail)
+        return
+
     if sub == "list":
         group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
         matcher.target = group_id
@@ -1148,22 +1167,196 @@ async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
     # ── show ──
     group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
     matcher.target = group_id
-    # 活动有真正的单查端点，但用户可能只给前缀：先取一页候选做消歧，
-    # 唯一命中后才发起单查请求。
     token = tail.strip().split()[0] if tail.strip() else ""
+    detail, error = await _resolve_calendar_event(bot, event, "gcal", group_id, token)
+    if detail is None:
+        await matcher.finish(format_error(error or "活动未找到"))
+    await send_long_message(matcher, _cal_detail(detail, group_id))
+
+
+def _take_cal_options(text):
+    """摘出 public / notify，其余原样返回。"""
+    access, notify, rest = "group", False, []
+    for token in text.split():
+        if token == "public":
+            access = "public"
+        elif token == "notify":
+            notify = True
+        else:
+            rest.append(token)
+    return access, notify, " ".join(rest)
+
+
+async def _resolve_calendar_event(bot, event, action, group_id, token):
+    """活动有单查端点，但仍要先取一页候选做前缀消歧。"""
     success, page_data, error = await call_authorized(bot, event, "gcal", group_id,
         get_vrc_client().get_group_calendar_events, group_id, n=_GCAL_FETCH, offset=0)
     if not success:
-        await matcher.finish(format_error(error or "获取活动列表失败"))
+        return None, error or "获取活动列表失败"
     try:
         event_id = _resolve_id_prefix([e.id for e in (page_data or [])], token, "cal_", "活动")
     except IdMatchError as exc:
         message = str(exc)
         if exc.candidates:
             message += "\n候选：\n" + "\n".join(exc.candidates[:10])
-        await matcher.finish(format_error(message))
-    success, detail, error = await call_authorized(bot, event, "gcal", group_id,
+        return None, message
+    success, detail, error = await call_authorized(bot, event, action, group_id,
         get_vrc_client().get_group_calendar_event, group_id, event_id)
     if not success or detail is None:
-        await matcher.finish(format_error(error or f"活动 {event_id} 未找到"))
-    await send_long_message(matcher, _cal_detail(detail, group_id))
+        return None, error or f"活动 {event_id} 未找到"
+    return detail, None
+
+
+async def _handle_gcal_write(bot, event, state, matcher, sub, action, selector, tail):
+    """add / edit / del 的准备阶段：解析参数并给出预览，等 yes 再提交。"""
+    group_id, _ = await select_target(bot, event, matcher, action, selector)
+    matcher.target = group_id
+    help_text = await render_command_help(GCAL_HELP, bot, event, group_id)
+
+    # ── del ──
+    if sub == "del":
+        token = tail.strip().split()[0] if tail.strip() else ""
+        detail, error = await _resolve_calendar_event(bot, event, action, group_id, token)
+        if detail is None:
+            await matcher.finish(format_error(error or "活动未找到"))
+        state.update(group_id=group_id, sub=sub, event_id=detail.id)
+        state["confirmation_proof"] = prepare_confirmation(
+            bot, event, action, group_id, "delete_group_calendar_event",
+            group_id, detail.id)
+        await matcher.send(
+            f"目标 VRChat 群：{group_id}\n"
+            f"将要删除：{detail.title or '（无标题）'}\n"
+            f"时间：{_cal_when(detail)}\nID：{detail.id}")
+        return
+
+    # ── edit：时间沿用原活动，只改标题/简介/可见性 ──
+    if sub == "edit":
+        parts = tail.split(maxsplit=1)
+        if not parts:
+            await matcher.finish(format_error("请提供活动 ID", help_text))
+        token = parts[0]
+        access, notify, rest = _take_cal_options(parts[1] if len(parts) > 1 else "")
+        detail, error = await _resolve_calendar_event(bot, event, action, group_id, token)
+        if detail is None:
+            await matcher.finish(format_error(error or "活动未找到"))
+        lines = rest.split("\n", 1)
+        title = lines[0].strip()
+        description = lines[1].strip() if len(lines) > 1 else ""
+        if not title:
+            await matcher.finish(format_error("请提供活动标题", help_text))
+        if not description:
+            await matcher.finish(format_error("请提供活动简介（标题后换行）", help_text))
+        # 时间保持不变：UpdateCalendarEventRequest 里时间是可选的，
+        # 但省略时服务端行为不明确，因此显式回填原值。
+        starts_at, ends_at = detail.startsAt, detail.endsAt
+        if not starts_at or not ends_at:
+            await matcher.finish(format_error(
+                "原活动缺少时间字段，无法安全修改",
+                "请用 #gcal del 后重建"))
+        state.update(group_id=group_id, sub=sub, event_id=detail.id,
+                     title=title, description=description, category=detail.category or "other",
+                     access_type=access, starts_at=starts_at, ends_at=ends_at,
+                     notify=notify, role_ids=list(detail.roleIds or []),
+                     platforms=list(detail.platforms or []),
+                     languages=list(detail.languages or []),
+                     tags=list(detail.tags or []))
+        state["confirmation_proof"] = prepare_confirmation(
+            bot, event, action, group_id, "update_group_calendar_event",
+            group_id, detail.id, title, description, detail.category or "other",
+            access, starts_at, ends_at, notify,
+            list(detail.roleIds or []), list(detail.platforms or []),
+            list(detail.languages or []), list(detail.tags or []))
+        await matcher.send(
+            f"目标 VRChat 群：{group_id}\n活动：{detail.id}\n"
+            f"时间：{describe_span(starts_at, ends_at)}（不变）\n"
+            f"可见范围：{'公开' if access == 'public' else '仅群内'}\n"
+            f"标题：{title}\n简介：{description}")
+        return
+
+    # ── add：<开始时间> <结束时间> [public] [notify] <标题>\n<简介> ──
+    access, notify, rest = _take_cal_options(tail)
+    tokens = rest.split(maxsplit=2)
+    if len(tokens) < 3:
+        await matcher.finish(format_error(
+            "参数不足", help_text))
+    start_raw, end_raw, body = tokens[0], tokens[1], tokens[2]
+    try:
+        starts_at = parse_local_time(start_raw)
+        ends_at = parse_local_time(end_raw)
+    except TimeParseError as error:
+        await matcher.finish(format_error(str(error), help_text))
+    span = describe_span(starts_at, ends_at)
+    if "不晚于" in span:
+        await matcher.finish(format_error("结束时间必须晚于开始时间", span))
+    lines = body.split("\n", 1)
+    title = lines[0].strip()
+    description = lines[1].strip() if len(lines) > 1 else ""
+    if not title:
+        await matcher.finish(format_error("请提供活动标题", help_text))
+    if not description:
+        await matcher.finish(format_error("请提供活动简介（标题后换行）", help_text))
+    if len(title) > 64:
+        await matcher.finish(format_error("标题最多 64 字", help_text))
+    state.update(group_id=group_id, sub=sub, title=title, description=description,
+                 category="other", access_type=access, starts_at=starts_at,
+                 ends_at=ends_at, notify=notify, role_ids=[],
+                 platforms=[], languages=[], tags=[])
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, action, group_id, "create_group_calendar_event",
+        group_id, title, description, "other", access, starts_at, ends_at, notify,
+        [], [], [], [])
+    await matcher.send(
+        f"目标 VRChat 群：{group_id}\n"
+        f"时间：{span}\n"
+        f"可见范围：{'公开' if access == 'public' else '仅群内'}\n"
+        f"分类：other（当前命令不提供分类选项）\n"
+        f"{'发送成员通知' if notify else '不发送通知'}\n"
+        f"标题：{title}\n简介：{description}\n"
+        "注意：创建的活动不是草稿，会直接出现在群日历上。")
+
+
+@gcal_cmd.got("confirm")
+async def handle_gcal_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                              confirm: str = ArgPlainText()):
+    sub = state.get("sub")
+    action = {"add": "gcal_add", "edit": "gcal_edit", "del": "gcal_del"}.get(sub)
+    matcher = ProtectedMatcher(globals()["gcal_cmd"], bot, event, action or "gcal")
+    matcher.target = state.get("group_id")
+    if confirm.strip().lower() != "yes":
+        await matcher.finish("操作已取消")
+    if action is None:
+        await matcher.finish("操作已失效，请重新发起")
+
+    allowed, error_msg = await authorize(bot, event, action,
+                                         expected_group_id=state["group_id"])
+    if not allowed:
+        await matcher.finish(error_msg)
+    await require_auth(matcher)
+    client, proof = get_vrc_client(), state.get("confirmation_proof")
+
+    if sub == "add":
+        success, created, error = await call_authorized(bot, event, action, state["group_id"],
+            client.create_group_calendar_event,
+            state["group_id"], state["title"], state["description"], state["category"],
+            state["access_type"], state["starts_at"], state["ends_at"],
+            state["notify"], state["role_ids"], state["platforms"],
+            state["languages"], state["tags"], _confirmation=proof)
+        msg = (format_success(f"活动已创建：{created.title}\n{created.id}\n"
+                              f"时间：{_cal_when(created)}")
+               if success and created else format_error(error or "创建活动失败"))
+    elif sub == "edit":
+        success, updated, error = await call_authorized(bot, event, action, state["group_id"],
+            client.update_group_calendar_event,
+            state["group_id"], state["event_id"], state["title"], state["description"],
+            state["category"], state["access_type"], state["starts_at"], state["ends_at"],
+            state["notify"], state["role_ids"], state["platforms"],
+            state["languages"], state["tags"], _confirmation=proof)
+        msg = (format_success(f"活动已更新：{updated.title}")
+               if success and updated else format_error(error or "修改活动失败"))
+    else:
+        success, _, error = await call_authorized(bot, event, action, state["group_id"],
+            client.delete_group_calendar_event,
+            state["group_id"], state["event_id"], _confirmation=proof)
+        msg = (format_success(f"活动已删除：{state['event_id']}")
+               if success else format_error(error or "删除活动失败"))
+    await matcher.finish(msg)

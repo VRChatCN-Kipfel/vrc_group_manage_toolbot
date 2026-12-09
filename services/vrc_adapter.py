@@ -9,7 +9,7 @@ from .authorization import authorize
 from .message_utils import core_error
 from ..utils import get_vrc_client
 from ..utils.VRC.vrc_models import (
-    User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry,
+    User, Group, Instance, GroupMember, Announcement, AuditLogEntry,
     InstanceShortName, GroupPost, GroupAnnouncement, CalendarEvent,
 )
 
@@ -23,7 +23,9 @@ READS = {
     "get_group_bans": ({"gbans"}, [GroupMember], True),
     "get_group_invites": ({"ginvites"}, [GroupMember], True),
     "search_group_members": ({"gsearch"}, [GroupMember], True),
-    "get_group_roles": ({"grole"}, [GroupRole], True),
+    # 角色读取由 services/group_roles.py 的 grole__roles_list 承担（走 grole_read），
+    # 不在此重复注册；早先这里还有一条 get_group_roles，与它路由相同、节点却是
+    # assign，属于会绕过 read 权限的死代码。
     "get_group_join_requests": ({"grequests"}, [GroupMember], True),
     "get_group_audit_logs": ({"gaudit"}, [AuditLogEntry], True),
     "get_current_user": ({"vrcCheck"}, User, False),
@@ -50,6 +52,9 @@ WRITES = {
     "create_group_post": ("gpost", GroupPost),
     "update_group_post": ("gpost_edit", GroupPost),
     "delete_group_post": ("gpost_del", "success"),
+    "create_group_calendar_event": ("gcal_add", CalendarEvent),
+    "update_group_calendar_event": ("gcal_edit", CalendarEvent),
+    "delete_group_calendar_event": ("gcal_del", "success"),
     "create_instance": ("gcreate", Instance),
     "close_instance": ("gclose", Instance),
 }
@@ -60,6 +65,14 @@ def _id(value, prefix):
     return isinstance(value, str) and bool(re.fullmatch(prefix + r"[A-Za-z0-9-]+", value))
 
 
+# 规范里 CalendarEventCategory / CalendarEventPlatform 的固定枚举。
+CALENDAR_CATEGORIES = frozenset({
+    "arts", "avatars", "dance", "education", "exploration", "film_media",
+    "gaming", "hangout", "music", "other", "performance", "roleplaying", "wellness",
+})
+CALENDAR_PLATFORMS = frozenset({"android", "ios", "standalonewindows"})
+
+
 def _transport(name, p):
     group = "/groups/" + quote(p["group_id"], safe="") if "group_id" in p else ""
     if name == "search_groups_strict": return "/groups/strictsearch", {"params": {"query": p["query"], "n": p.get("n", 100), "offset": p.get("offset", 0)}}
@@ -68,7 +81,6 @@ def _transport(name, p):
     if name == "get_instance": return "/instances/" + quote(p["instance_id"], safe=":~()"), {}
     if name == "get_group": return group, {}
     if name == "get_group_instances": return group + "/instances", {}
-    if name == "get_group_roles": return group + "/roles", {}
     if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
     if name == "get_group_bans": return group + "/bans", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
     if name == "get_group_invites": return group + "/invites", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
@@ -85,17 +97,26 @@ def _transport(name, p):
         return group + "/requests/" + quote(p["user_id"], safe=""), {"json": {"action": "accept" if name == "respond_join_request" else "reject"}}
     if name == "create_group_announcement": return group + "/announcement", {"json": {"title": p["title"], "text": p["text"]}}
     if name == "delete_group_announcement": return group + "/announcement", {}
-    if name in {"get_group_calendar_events", "get_group_calendar_event"}:
+    if name in {"get_group_calendar_events", "get_group_calendar_event",
+                "create_group_calendar_event", "update_group_calendar_event",
+                "delete_group_calendar_event"}:
         # 日历不在 /groups/ 命名空间下，路径以 /calendar/{groupId} 开头。
         base = "/calendar/" + quote(p["group_id"], safe="")
-        if name == "get_group_calendar_event":
-            return base + "/" + quote(p["event_id"], safe=""), {}
-        params = {}
-        for src, dst in (("n", "n"), ("offset", "offset"), ("after", "after"),
-                         ("sort", "sort"), ("month_date", "date")):
-            if p.get(src) is not None:
-                params[dst] = p[src]
-        return base, ({"params": params} if params else {})
+        if name == "get_group_calendar_events":
+            params = {}
+            for src, dst in (("n", "n"), ("offset", "offset"), ("after", "after"),
+                             ("sort", "sort"), ("month_date", "date")):
+                if p.get(src) is not None:
+                    params[dst] = p[src]
+            return base, ({"params": params} if params else {})
+        if name == "create_group_calendar_event":
+            return base + "/event", {"json": _calendar_body(p)}
+        event_path = base + "/" + quote(p["event_id"], safe="")
+        if name == "delete_group_calendar_event":
+            return event_path, {}
+        if name == "update_group_calendar_event":
+            return event_path + "/event", {"json": _calendar_body(p)}
+        return event_path, {}
     if name in {"create_instance_announcement", "get_instance_short_name"}:
         # worldId 与 instanceId 分开编码后再以冒号连接；instanceId 自身可能含
         # ~ ( ) = - 等实例标记字符，不能整段 quote。
@@ -145,7 +166,6 @@ PARAMS = {
     "get_group_invites": ("group_id", "n", "offset"),
     "search_group_members": ("group_id", "query"),
     "revoke_group_invite": ("group_id", "user_id"),
-    "get_group_roles": ("group_id",),
     "get_group_join_requests": ("group_id", "n", "offset", "blocked"), "get_group_audit_logs": ("group_id", "n"),
     "invite_user_to_group": ("group_id", "user_id"), "kick_user_from_group": ("group_id", "user_id"),
     "ban_user_from_group": ("group_id", "user_id"), "unban_user_from_group": ("group_id", "user_id"),
@@ -158,6 +178,15 @@ PARAMS = {
     "get_group_announcement": ("group_id",),
     "get_group_calendar_events": ("group_id", "n", "offset", "after", "sort", "month_date"),
     "get_group_calendar_event": ("group_id", "event_id"),
+    # update 与 create 用同一组字段：UpdateCalendarEventRequest 里它们都是可选的，
+    # 但我们要求给全，避免“局部更新”把没提到的字段悄悄清空。
+    "create_group_calendar_event": ("group_id", "title", "description", "category",
+                                    "access_type", "starts_at", "ends_at", "notify",
+                                    "role_ids", "platforms", "languages", "tags"),
+    "update_group_calendar_event": ("group_id", "event_id", "title", "description", "category",
+                                    "access_type", "starts_at", "ends_at", "notify",
+                                    "role_ids", "platforms", "languages", "tags"),
+    "delete_group_calendar_event": ("group_id", "event_id"),
     "get_group_posts": ("group_id", "n", "offset", "public_only"),
     # update 复用同一个 CreateGroupPostRequest（四个字段全必填），故与 create 同参。
     "create_group_post": ("group_id", "title", "text", "visibility", "notify", "role_ids"),
@@ -169,12 +198,39 @@ PARAMS = {
 }
 
 
+def _calendar_body(p):
+    """构造活动请求体。
+
+    规范里 isDraft 默认 true：不显式传 false，创建出来就是草稿，
+    不会出现在群日历上。这里一律显式给出，避免“建了但看不到”。
+    """
+    body = {
+        "title": p["title"],
+        "description": p["description"],
+        "category": p["category"],
+        "accessType": p["access_type"],
+        "startsAt": p["starts_at"],
+        "endsAt": p["ends_at"],
+        "sendCreationNotification": p["notify"],
+        "isDraft": False,
+    }
+    if p.get("role_ids"):
+        body["roleIds"] = list(p["role_ids"])
+    if p.get("platforms"):
+        body["platforms"] = list(p["platforms"])
+    if p.get("languages"):
+        body["languages"] = list(p["languages"])
+    if p.get("tags"):
+        body["tags"] = list(p["tags"])
+    return body
+
+
 def _validate(name, p):
     if set(p) - set(PARAMS[name]): return False
     required = set(PARAMS[name]) - {
         "n", "offset", "target_qq_group_id", "sort", "roleId", "blocked", "public_only",
         "role_ids", "age_gate", "queue_enabled", "display_name", "closed_at",
-        "hard_close", "after", "month_date",
+        "hard_close", "after", "month_date", "platforms", "languages", "tags",
     }
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
@@ -195,6 +251,28 @@ def _validate(name, p):
                 or any(not _id(x, "grol_") for x in p["role_ids"])): return False
     if "post_id" in p and not _id(p["post_id"], "not_"): return False
     if "event_id" in p and not _id(p["event_id"], "cal_"): return False
+    if name in {"create_group_calendar_event", "update_group_calendar_event"}:
+        # 规范里 title 最长 64、description 至少 1 字符，category 与 accessType
+        # 都是固定枚举；不校验就会在服务端吃 400。
+        if not isinstance(p["title"], str) or not 1 <= len(p["title"]) <= 64: return False
+        if not isinstance(p["description"], str) or not 1 <= len(p["description"]) <= 8000:
+            return False
+        if p["category"] not in CALENDAR_CATEGORIES: return False
+        if p["access_type"] not in {"group", "public"}: return False
+        for key in ("starts_at", "ends_at"):
+            if not isinstance(p[key], str) or not p[key]: return False
+        if type(p["notify"]) is not bool: return False
+        if p.get("role_ids") and (not isinstance(p["role_ids"], list) or len(p["role_ids"]) > 100
+                or any(not _id(x, "grol_") for x in p["role_ids"])): return False
+        if p.get("platforms") and (not isinstance(p["platforms"], list)
+                or any(x not in CALENDAR_PLATFORMS for x in p["platforms"])): return False
+        if p.get("tags") and (not isinstance(p["tags"], list) or len(p["tags"]) > 5
+                or any(not isinstance(x, str) or not 1 <= len(x) <= 100 for x in p["tags"])):
+            return False
+        if p.get("languages") and (not isinstance(p["languages"], list)
+                or len(p["languages"]) > 3
+                or any(not isinstance(x, str) or len(x) != 3 for x in p["languages"])):
+            return False
     if "public_only" in p and type(p["public_only"]) is not bool: return False
     if name == "create_instance":
         # 只开群实例：type 由传输层固定为 group，这里校验群内可见性与区域。
@@ -317,14 +395,17 @@ def build_core(client, authorization=authorize):
                "create_group_announcement": "POST", "delete_group_announcement": "DELETE",
                "create_instance_announcement": "POST",
                "create_group_post": "POST", "update_group_post": "PUT", "delete_group_post": "DELETE",
+               "create_group_calendar_event": "POST", "update_group_calendar_event": "PUT",
+               "delete_group_calendar_event": "DELETE",
                "create_instance": "POST", "close_instance": "DELETE"}
     for name, (action, model) in WRITES.items():
         # 可判定的“未执行”：服务端在查资源前就拒绝，请求不会产生副作用。
-        # 房内公告 403 是未在房内/非群实例；开房 403/400 是缺 group-instance-*
-        # 权限或参数被拒。其余写操作保持默认，不随顺放宽。
+        # 房内公告 403 是未在房内/非群实例；建活动/开房 400/403 是参数被拒
+        # 或缺对应权限。其余写操作保持默认，不随顺放宽。
         rejected = {
             "create_instance_announcement": (403,),
             "create_instance": (400, 403),
+            "create_group_calendar_event": (400, 403),
         }.get(name, ())
         core.register_operation(OperationSpec(action.lower() + "__" + name, action, methods[name],
             lambda p, n=name: _transport(n, p)[0], lambda p, n=name: _validate(n, p),
