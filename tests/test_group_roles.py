@@ -201,7 +201,12 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
               "split_target": lambda text: (text.split(maxsplit=1)[0], text.split(maxsplit=1)[1]),
               "resolve_group_target": resolver, "authorize_bounded": AsyncMock(return_value=(True, "")),
               "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService, "RoleError": roles.RoleError,
-              "send_long_message": long_message}
+              "send_long_message": long_message,
+              # 模块级常量不会随函数一起被 exec，需要手工带入。
+              "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
+                                         "new", "edit", "del"}),
+              "RoleDefinitionService": roles.RoleDefinitionService,
+              "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "actual-role-plugin", "exec"), ns)
         for command in ("list", "show Target", "set usr_test Target"):
             with self.assertRaises(Stop):
@@ -247,7 +252,12 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
                           "grole_cmd": matcher, "resolve_group_target": resolve,
                           "authorize_bounded": AsyncMock(return_value=(True, "")),
                           "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService,
-                          "RoleError": roles.RoleError, "send_long_message": messages.send_long_message}
+                          "RoleError": roles.RoleError, "send_long_message": messages.send_long_message,
+                          # 模块级常量不随函数一起 exec，需要手工带入。
+                          "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
+                                                     "new", "edit", "del"}),
+                          "RoleDefinitionService": roles.RoleDefinitionService,
+                          "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
                     exec(compile(ast.Module(body=functions, type_ignores=[]), "real-final-role-handler", "exec"), ns)
                     if failure == "closed": await lifecycle.close()
                     # Read is authorized by Core; actual final send independently fails.

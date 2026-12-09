@@ -428,15 +428,15 @@ async def handle_gannounce(bot: Bot, event: MessageEvent, state: T_State,
     text = args.extract_plain_text().strip()
     selector, remainder = split_target(text)
     head = remainder.split(maxsplit=1)
-    sub = (head[0].lower() if head else "") or "list"
+    sub = head[0].lower() if head else ""
     tail = head[1] if len(head) > 1 else ""
 
+    # 没有子命令就只给用法，不做任何动作。
+    # 曾经把“无子命令但写了内容”当作 set，结果拼错一个词就会弹出替换确认。
+    if not sub:
+        await matcher.finish(_GANNOUNCE_USAGE)
     if sub not in {"list", "set", "del"}:
-        # 无子命令、但写了内容时，按 set 处理，避免用户被语法卡住。
-        if remainder:
-            sub, tail = "set", remainder
-        else:
-            await matcher.finish(format_error("未知子命令", _GANNOUNCE_USAGE))
+        await matcher.finish(format_error(f"未知子命令：{sub}", _GANNOUNCE_USAGE))
 
     if sub == "list":
         group_id, _ = await select_target(bot, event, matcher, "gannounce_read", selector or "")

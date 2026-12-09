@@ -12,13 +12,18 @@ from ..services.group_roles import RoleService, RoleDefinitionService, RoleError
 grole_cmd = on_command("grole", priority=5, block=True)
 
 
+_SUBCOMMANDS = frozenset({"list", "show", "add", "remove", "set", "new", "edit", "del"})
+
+
 @grole_cmd.handle()
 async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Message = CommandArg()):
     matcher = ProtectedMatcher(globals()["grole_cmd"], bot, event, "grole")
     try:
         text = args.extract_plain_text().strip()
+        # 子命令白名单必须与下面实际支持的分支保持一致；
+        # 漏一个就会把子命令当成群目标去解析，直接报“目标格式无效”。
         head = text.split(maxsplit=1)
-        if head and head[0].lower() in {"list", "show", "add", "remove", "set"}:
+        if head and head[0].lower() in _SUBCOMMANDS:
             explicit = None
         else:
             explicit, text = split_target(text)
