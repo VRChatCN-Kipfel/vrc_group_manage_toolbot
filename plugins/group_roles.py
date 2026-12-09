@@ -7,28 +7,57 @@ from ..services.group_target import resolve_group_target, split_target
 from ..services.message_utils import ProtectedMatcher, authorize_bounded, send_long_message
 from ..services.vrc_adapter import get_vrc_core
 from ..services.group_roles import RoleService, RoleDefinitionService, RoleError, GROUP_PERMISSIONS
+from ..services.help_view import CommandHelp, Subcommand, render_help, collect_allowed
+from ..services.global_config import global_config
 
 
 grole_cmd = on_command("grole", priority=5, block=True)
 
 
-_SUBCOMMANDS = frozenset({"list", "show", "add", "remove", "set", "new", "edit", "del"})
+# 子命令表同时承担三件事：白名单、权限节点映射、帮助文本。
+# 上一版把三者分开写，结果白名单漏了 new/edit/del，新子命令实际不可用。
+GROLE_HELP = CommandHelp(
+    name="grole",
+    subcommands=(
+        Subcommand("list", "grole_read", "list", "列出群角色"),
+        Subcommand("show", "grole_read", "show <角色ID或精确名称>", "查看单个角色"),
+        Subcommand("add", "grole", "add <usr_用户ID> <角色ID或精确名称>",
+                   "给成员增加角色"),
+        Subcommand("remove", "grole", "remove <usr_用户ID> <角色ID或精确名称>",
+                   "给成员移除角色"),
+        Subcommand("new", "grole_manage", "new <名称> [perm=a,b] [desc=说明]", "创建角色"),
+        Subcommand("edit", "grole_manage", "edit <角色> [name=新名] [perm=a,b] [desc=说明]",
+                   "修改角色定义"),
+        Subcommand("del", "grole_manage", "del <角色>", "删除角色定义"),
+        Subcommand("set", "grole", "set", "（不支持：无原子整表替换端点）", runnable=False),
+    ),
+    note=("说明：add/remove 改成员归属，new/edit/del 改角色定义本身，"
+          "两者权限不同。perm= 不支持 \"*\" 通配。"),
+)
 
-# 子命令 → 授权节点。三者语义不同：
-#   read   只看角色定义与归属
-#   assign 改成员的角色归属（add / remove）
-#   manage 改角色定义本身（new / edit / del）
-# set 是显式拒绝的保留分支，沿用 assign 以便给出明确答复。
-_SUBCOMMAND_ACTIONS = {
-    "list": "grole_read", "show": "grole_read",
-    "add": "grole", "remove": "grole", "set": "grole",
-    "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage",
-}
+_SUBCOMMANDS = frozenset(s.name for s in GROLE_HELP.subcommands)
 
 
 def _action_for(kind):
     """未知子命令回落 read：只读是最小权限，不能因拼错而越权。"""
-    return _SUBCOMMAND_ACTIONS.get(kind, "grole_read")
+    for sub in GROLE_HELP.subcommands:
+        if sub.name == kind:
+            return sub.action
+    return "grole_read"
+
+
+async def _render_grole_help(bot, event, target=None):
+    """按当前模式渲染帮助；严格模式逐个子命令查权限。"""
+    if not global_config.is_strict_help:
+        return render_help(GROLE_HELP, None)
+
+    async def checker(action):
+        allowed, _ = await authorize_bounded(bot, event, action,
+                                             target_group_id=target, expected_group_id=target)
+        return allowed is True
+
+    allowed = await collect_allowed(checker, GROLE_HELP.all_actions())
+    return render_help(GROLE_HELP, allowed)
 
 
 @grole_cmd.handle()
@@ -102,12 +131,7 @@ async def handle_grole(bot: Bot, event: MessageEvent, state: T_State, args: Mess
             await matcher.send(plan.preview())
             return
         if kind not in {"add", "remove"} or len(parts) != 3:
-            raise RoleError(
-                "用法：#grole [群目标] list / show / add / remove / new / edit / del\n"
-                "add|remove <usr_用户ID> <角色ID或精确名称>\n"
-                "new <名称> [perm=a,b] [desc=说明]\n"
-                "edit <角色> [name=新名] [perm=a,b] [desc=说明]\n"
-                "del <角色>")
+            raise RoleError(await _render_grole_help(bot, event, group))
         plan = await service.prepare(source, group, parts[1], parts[2], kind)
         state["role_plan"] = plan
         state["role_action"] = action

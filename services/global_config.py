@@ -7,6 +7,7 @@
 """
 
 from pathlib import Path
+import os
 
 import yaml
 from nonebot import logger, require
@@ -30,6 +31,18 @@ def _resolve_config_dir() -> Path:
 
 
 CONFIG_DIR = _resolve_config_dir()
+
+# 严格帮助模式：帮助文本按调用者权限裁剪。
+# 用环境变量而非配置文件，理由与 OBLP_* 一致——这是部署侧的策略，
+# 属于“这个实例怎么运营”，不是业务数据，改它应当重启而非热加载。
+STRICT_HELP_ENV = "VRC_STRICT_HELP"
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _read_strict_help() -> bool:
+    raw = os.environ.get(STRICT_HELP_ENV, "")
+    return raw.strip().lower() in _TRUTHY
 
 
 def _ensure_user_config() -> None:
@@ -104,6 +117,11 @@ class GlobalConfig:
         self.binding_settings = binding_data.get("binding", {})
 
         logger.info(f"全局配置加载完成（目录: {CONFIG_DIR}）")
+
+    @property
+    def is_strict_help(self) -> bool:
+        """帮助是否按权限裁剪。每次读取环境变量，测试可即时覆盖。"""
+        return _read_strict_help()
 
     @property
     def is_blacklist_enabled(self) -> bool:

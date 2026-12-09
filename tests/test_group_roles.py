@@ -17,6 +17,24 @@ spec = importlib.util.spec_from_file_location("offline_roles.group_roles", ROOT 
 roles = importlib.util.module_from_spec(spec); sys.modules[spec.name] = roles; spec.loader.exec_module(roles)
 from offline_roles.vrc_core import VRCCore, Limits
 
+# help_view 是纯模块，不依赖 NoneBot，可单独加载。
+_help_spec = importlib.util.spec_from_file_location(
+    "offline_help_view", ROOT / "services/help_view.py")
+plugin_help = importlib.util.module_from_spec(_help_spec)
+sys.modules[_help_spec.name] = plugin_help
+_help_spec.loader.exec_module(plugin_help)
+# GROLE_HELP 定义在插件层，用 AST 抽出它的定义与依赖常量。
+_plugin_src = (ROOT / "plugins/group_roles.py").read_text(encoding="utf-8")
+_plugin_tree = __import__("ast").parse(_plugin_src)
+_help_node = next(n for n in _plugin_tree.body
+                  if isinstance(n, __import__("ast").Assign)
+                  and getattr(n.targets[0], "id", None) == "GROLE_HELP")
+_plugin_help_env = {"CommandHelp": plugin_help.CommandHelp,
+                    "Subcommand": plugin_help.Subcommand}
+exec(compile(__import__("ast").Module(body=[_help_node], type_ignores=[]),
+             "grole-help", "exec"), _plugin_help_env)
+plugin_help.GROLE_HELP = _plugin_help_env["GROLE_HELP"]
+
 
 class Lease:
     generation = 1
@@ -210,12 +228,14 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
               "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService, "RoleError": roles.RoleError,
               "send_long_message": long_message,
               # 模块级常量不会随函数一起被 exec，需要手工带入。
-              "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
-                                         "new", "edit", "del"}),
-              "_SUBCOMMAND_ACTIONS": {
-                  "list": "grole_read", "show": "grole_read",
-                  "add": "grole", "remove": "grole", "set": "grole",
-                  "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage"},
+              # 子命令表与帮助共用同一份定义，直接带进来。
+              "GROLE_HELP": plugin_help.GROLE_HELP,
+              "_SUBCOMMANDS": frozenset(s.name for s in plugin_help.GROLE_HELP.subcommands),
+              "Subcommand": plugin_help.Subcommand,
+              "CommandHelp": plugin_help.CommandHelp,
+              "render_help": plugin_help.render_help,
+              "collect_allowed": plugin_help.collect_allowed,
+              "global_config": SimpleNamespace(is_strict_help=False),
               "RoleDefinitionService": roles.RoleDefinitionService,
               "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
         exec(compile(ast.Module(body=functions, type_ignores=[]), "actual-role-plugin", "exec"), ns)
@@ -269,12 +289,13 @@ class RolesTests(unittest.IsolatedAsyncioTestCase):
                           "get_vrc_core": lambda: self.core, "RoleService": roles.RoleService,
                           "RoleError": roles.RoleError, "send_long_message": messages.send_long_message,
                           # 模块级常量不随函数一起 exec，需要手工带入。
-                          "_SUBCOMMANDS": frozenset({"list", "show", "add", "remove", "set",
-                                                     "new", "edit", "del"}),
-                          "_SUBCOMMAND_ACTIONS": {
-                              "list": "grole_read", "show": "grole_read",
-                              "add": "grole", "remove": "grole", "set": "grole",
-                              "new": "grole_manage", "edit": "grole_manage", "del": "grole_manage"},
+                          "GROLE_HELP": plugin_help.GROLE_HELP,
+                          "_SUBCOMMANDS": frozenset(s.name for s in plugin_help.GROLE_HELP.subcommands),
+                          "Subcommand": plugin_help.Subcommand,
+                          "CommandHelp": plugin_help.CommandHelp,
+                          "render_help": plugin_help.render_help,
+                          "collect_allowed": plugin_help.collect_allowed,
+                          "global_config": SimpleNamespace(is_strict_help=False),
                           "RoleDefinitionService": roles.RoleDefinitionService,
                           "GROUP_PERMISSIONS": roles.GROUP_PERMISSIONS}
                     exec(compile(ast.Module(body=functions, type_ignores=[]), "real-final-role-handler", "exec"), ns)

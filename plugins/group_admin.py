@@ -10,6 +10,26 @@ from ..services.vrc_adapter import call_vrc, prepare_confirmation
 from ..services.authorization import authorize
 from ..services.group_target import resolve_group_target, split_target
 from ..services.message_utils import authorize_bounded, ProtectedMatcher, format_success, format_error, send_long_message
+from ..services.help_view import CommandHelp, Subcommand, render_help, collect_allowed
+from ..services.global_config import global_config
+
+
+async def render_command_help(spec, bot, event, target=None):
+    """按当前模式渲染命令帮助。
+
+    普通模式原样展示；严格模式先逐个子命令查权限，只保留有权限的行。
+    查询异常一律按无权限处理（失败即收紧），不因服务故障暴露全量能力。
+    """
+    if not global_config.is_strict_help:
+        return render_help(spec, None)
+
+    async def checker(action):
+        allowed, _ = await authorize(bot, event, action,
+                                     target_group_id=target, expected_group_id=target)
+        return allowed is True
+
+    allowed = await collect_allowed(checker, spec.all_actions())
+    return render_help(spec, allowed)
 
 
 async def require_auth(matcher, client=None):
@@ -412,12 +432,14 @@ async def handle_greject(bot: Bot, event: MessageEvent, args: Message = CommandA
 
 gannounce_cmd = on_command("gannounce", priority=5, block=True)
 
-_GANNOUNCE_USAGE = (
-    "用法: #gannounce [群目标] <子命令>\n"
-    "  list            查看当前公告（默认）\n"
-    "  set <标题>\\n<正文>  发布或替换当前公告\n"
-    "  del             删除当前公告\n"
-    "说明：该接口只有一个公告位，set 会整体替换，不是新增。多条内容请用 #gposts。"
+GANNOUNCE_HELP = CommandHelp(
+    name="gannounce",
+    subcommands=(
+        Subcommand("list", "gannounce_read", "list", "查看当前公告"),
+        Subcommand("set", "gannounce", "set <标题>\\n<正文>", "发布或替换当前公告"),
+        Subcommand("del", "gdelannounce", "del", "删除当前公告"),
+    ),
+    note="说明：该接口只有一个公告位，set 会整体替换，不是新增。多条内容请用 #gposts。",
 )
 
 
@@ -434,9 +456,11 @@ async def handle_gannounce(bot: Bot, event: MessageEvent, state: T_State,
     # 没有子命令就只给用法，不做任何动作。
     # 曾经把“无子命令但写了内容”当作 set，结果拼错一个词就会弹出替换确认。
     if not sub:
-        await matcher.finish(_GANNOUNCE_USAGE)
-    if sub not in {"list", "set", "del"}:
-        await matcher.finish(format_error(f"未知子命令：{sub}", _GANNOUNCE_USAGE))
+        await matcher.finish(await render_command_help(GANNOUNCE_HELP, bot, event, selector or None))
+    if sub not in {s.name for s in GANNOUNCE_HELP.subcommands}:
+        await matcher.finish(format_error(
+            f"未知子命令：{sub}",
+            await render_command_help(GANNOUNCE_HELP, bot, event, selector or None)))
 
     if sub == "list":
         group_id, _ = await select_target(bot, event, matcher, "gannounce_read", selector or "")
@@ -470,7 +494,9 @@ async def handle_gannounce(bot: Bot, event: MessageEvent, state: T_State,
         title = parts[0].strip()
         content = parts[1].strip() if len(parts) > 1 else ""
         if not title:
-            await matcher.finish(format_error("请提供公告标题", _GANNOUNCE_USAGE))
+            await matcher.finish(format_error(
+                "请提供公告标题",
+                await render_command_help(GANNOUNCE_HELP, bot, event, group_id)))
         if not content:
             content = title
         state["title"] = title
@@ -661,16 +687,22 @@ async def handle_iannounce_confirm(bot: Bot, event: MessageEvent, state: T_State
 
 gposts_cmd = on_command("gposts", priority=5, block=True)
 
-_GPOSTS_USAGE = (
-    "用法: #gposts [群目标] <子命令>\n"
-    "  list [页] [public_only=true] [contains=...]   列出群帖（ID/标题/摘要/长度/时间）\n"
-    "  show <帖子ID>                         查看单帖全文\n"
-    "  add  [public] [notify] [role=grol_x] <标题>\\n<正文>    发布\n"
-    "  edit <帖子ID> [public] [notify] [role=] <标题>\\n<正文>  整篇覆盖\n"
-    "  del  <帖子ID>                                  删除\n"
-    "说明：帖子 ID 可用开头几位（至少 4 位，如 show 3fa1），"
-    "唯一命中才执行；有歧义会列出候选让你补全。"
-    "edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"
+# 子命令、权限节点、帮助行绑在一处，避免三者各写一遍后漂移。
+GPOSTS_HELP = CommandHelp(
+    name="gposts",
+    subcommands=(
+        Subcommand("list", "gposts", "list [页] [public_only=true] [contains=...]",
+                   "列出群帖（ID/标题/摘要/长度/时间）"),
+        Subcommand("show", "gposts", "show <帖子ID>", "查看单帖全文"),
+        Subcommand("add", "gpost", "add [public] [notify] [role=grol_x] <标题>\\n<正文>",
+                   "发布群帖"),
+        Subcommand("edit", "gpost_edit", "edit <帖子ID> [public] [notify] [role=] <标题>\\n<正文>",
+                   "整篇覆盖"),
+        Subcommand("del", "gpost_del", "del <帖子ID>", "删除群帖"),
+    ),
+    note=("说明：帖子 ID 可用开头几位（至少 4 位，如 show 3fa1），"
+          "唯一命中才执行；有歧义会列出候选让你补全。"
+          "edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"),
 )
 
 # 列表里每条正文最多铺这么多字，避免长帖把聊天刷屏。
@@ -821,11 +853,13 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
     head = remainder.split(maxsplit=1)
     sub = (head[0].lower() if head else "") or "list"
     tail = head[1] if len(head) > 1 else ""
-    if sub not in {"list", "show", "add", "edit", "del"}:
-        await matcher.finish(format_error("未知子命令", _GPOSTS_USAGE))
+    # 子命令表与帮助共用一份，不再另写字面量集合。
+    spec_by_name = {s.name: s for s in GPOSTS_HELP.subcommands}
+    if sub not in spec_by_name:
+        await matcher.finish(format_error(
+            "未知子命令", await render_command_help(GPOSTS_HELP, bot, event)))
 
-    action = {"list": "gposts", "show": "gposts", "add": "gpost",
-              "edit": "gpost_edit", "del": "gpost_del"}[sub]
+    action = spec_by_name[sub].action
     matcher.action = action
     prefix = (selector + " ") if selector else ""
 
@@ -887,9 +921,12 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
         title = parts[0].strip()
         content = parts[1].strip() if len(parts) > 1 else ""
         if not title:
-            await matcher.finish(format_error("请提供帖子标题", _GPOSTS_USAGE))
+            await matcher.finish(format_error(
+                "请提供帖子标题", await render_command_help(GPOSTS_HELP, bot, event, group_id)))
         if not content:
-            await matcher.finish(format_error("请提供帖子正文（标题后换行）", _GPOSTS_USAGE))
+            await matcher.finish(format_error(
+                "请提供帖子正文（标题后换行）",
+                await render_command_help(GPOSTS_HELP, bot, event, group_id)))
         state.update(group_id=group_id, sub=sub, title=title, text=content,
                      visibility=visibility, notify=notify, role_ids=role_ids)
         state["confirmation_proof"] = prepare_confirmation(
@@ -903,7 +940,9 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
     # ── edit / del ──
     parts = tail.split(maxsplit=1)
     if not parts:
-        await matcher.finish(format_error("请提供帖子 ID 或它的开头几位", _GPOSTS_USAGE))
+        await matcher.finish(format_error(
+            "请提供帖子 ID 或它的开头几位",
+            await render_command_help(GPOSTS_HELP, bot, event, selector or None)))
     group_id, _ = await select_target(bot, event, matcher, action, selector or "")
     matcher.target = group_id
     # edit/del 是写操作：前缀必须唯一命中，歧义一律拒绝，绝不取第一个。
@@ -990,12 +1029,15 @@ async def handle_gposts_confirm(bot: Bot, event: MessageEvent, state: T_State,
 
 gcal_cmd = on_command("gcal", priority=5, block=True)
 
-_GCAL_USAGE = (
-    "用法: #gcal [群目标] <子命令>\n"
-    "  list [页] [after=<ISO时间>] [sort=startTime_ascending]   列出活动\n"
-    "  show <活动ID>                        查看单场活动详情\n"
-    "说明：活动 ID 可用开头几位（至少 4 位），唯一命中才执行；"
-    "有歧义会列出候选让你补全。"
+GCAL_HELP = CommandHelp(
+    name="gcal",
+    subcommands=(
+        Subcommand("list", "gcal", "list [页] [after=<ISO时间>] [sort=startTime_ascending]",
+                   "列出活动"),
+        Subcommand("show", "gcal", "show <活动ID>", "查看单场活动详情"),
+    ),
+    note=("说明：活动 ID 可用开头几位（至少 4 位），唯一命中才执行；"
+          "有歧义会列出候选让你补全。"),
 )
 
 _GCAL_FETCH = 20
@@ -1055,8 +1097,10 @@ async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
     head = remainder.split(maxsplit=1)
     sub = (head[0].lower() if head else "") or "list"
     tail = head[1] if len(head) > 1 else ""
-    if sub not in {"list", "show"}:
-        await matcher.finish(format_error("未知子命令", _GCAL_USAGE))
+    if sub not in {s.name for s in GCAL_HELP.subcommands}:
+        await matcher.finish(format_error(
+            "未知子命令",
+            await render_command_help(GCAL_HELP, bot, event, selector or None)))
 
     if sub == "list":
         group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
@@ -1070,7 +1114,9 @@ async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
             elif token.startswith("sort=") and token[5:]:
                 sort = token[5:]
             else:
-                await matcher.finish(format_error(f"无法识别的参数：{token}", _GCAL_USAGE))
+                await matcher.finish(format_error(
+                    f"无法识别的参数：{token}",
+                    await render_command_help(GCAL_HELP, bot, event, group_id)))
         if not 1 <= page <= 1000:
             await matcher.finish(format_error("页码超出范围"))
         kwargs = {"n": _GCAL_FETCH, "offset": (page-1)*_GCAL_FETCH}

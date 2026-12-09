@@ -31,6 +31,28 @@ def _module_source(name):
     return (ROOT / f"plugins/{name}.py").read_text(encoding="utf-8")
 
 
+def _grole_table_names():
+    """从 GROLE_HELP 结构化表里取出子命令名。
+
+    白名单现在是这张表推导出来的，所以直接读表比正则匹配字面量可靠。
+    """
+    source = _module_source("group_roles")
+    tree = ast.parse(source)
+    node = next((n for n in tree.body
+                 if isinstance(n, ast.Assign)
+                 and getattr(n.targets[0], "id", None) == "GROLE_HELP"), None)
+    if node is None:
+        raise AssertionError("未找到 GROLE_HELP 定义")
+    names = set()
+    for call in ast.walk(node):
+        if (isinstance(call, ast.Call)
+                and getattr(call.func, "id", None) == "Subcommand"
+                and call.args
+                and isinstance(call.args[0], ast.Constant)):
+            names.add(call.args[0].value)
+    return names
+
+
 class DefaultSubcommandTests(unittest.TestCase):
     def test_announce_has_no_default_action(self):
         """#gannounce 无子命令时必须只给用法，不能落到 set。"""
@@ -61,22 +83,26 @@ class DefaultSubcommandTests(unittest.TestCase):
             self.assertNotIn(default, SIDE_EFFECT_SUBS)
 
     def test_role_subcommands_cover_every_branch(self):
-        """grole 的子命令白名单必须覆盖实际实现的每个分支。
+        """grole 的子命令表必须覆盖实际实现的每个分支。
 
         漏一个就会把该子命令当成群目标去解析，直接报“目标格式无效”——
-        new/edit/del 就曾因此不可用。
+        new/edit/del 就曾因此不可用。白名单现在由 GROLE_HELP 推导，
+        所以直接核对那张家表与实际分派是否一致。
         """
         source = _module_source("group_roles")
         tree = ast.parse(source)
-        allowed = None
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Assign)
-                    and getattr(node.targets[0], "id", None) == "_SUBCOMMANDS"):
-                allowed = {
-                    elt.value for elt in node.value.args[0].elts
-                    if isinstance(elt, ast.Constant)
-                }
-        self.assertIsNotNone(allowed, "未找到 _SUBCOMMANDS 白名单")
+
+        # 白名单是推导的：_SUBCOMMANDS = frozenset(s.name for s in GROLE_HELP.subcommands)
+        whitelist = next((n for n in ast.walk(tree)
+                          if isinstance(n, ast.Assign)
+                          and getattr(n.targets[0], "id", None) == "_SUBCOMMANDS"), None)
+        self.assertIsNotNone(whitelist, "未找到 _SUBCOMMANDS 定义")
+        seg = ast.get_source_segment(source, whitelist)
+        self.assertIn("GROLE_HELP.subcommands", seg,
+                      "白名单应从子命令表推导，而不是另写字面量")
+
+        table = _grole_table_names()
+        self.assertTrue({"new", "edit", "del"} <= table)
 
         # 只收集对 kind 的比较，避免把 `confirm != "yes"` 之类的词也算进来。
         handled = set()
@@ -94,13 +120,13 @@ class DefaultSubcommandTests(unittest.TestCase):
                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                             handled.add(elt.value)
 
-        missing = {h for h in handled if h not in allowed}
+        missing = {h for h in handled if h not in table}
         self.assertEqual(missing, set(),
-                         f"这些子命令没进白名单，会被当成群目标：{sorted(missing)}")
-        # 白名单里的每一项都应有对应实现分支，否则是许了做不到的动作。
-        unused = allowed - handled
-        self.assertEqual(unused, set(), f"白名单里有未实现的分支：{sorted(unused)}")
-        self.assertTrue({"new", "edit", "del"} <= allowed)
+                         f"这些子命令没进子命令表，会被当成群目标：{sorted(missing)}")
+        # 表里的每一项都应有对应实现分支（set 是显式拒绝，单独判）。
+        unused = table - handled - {"set"}
+        self.assertEqual(unused, set(), f"子命令表里有未实现的分支：{sorted(unused)}")
+        self.assertTrue({"new", "edit", "del"} <= table)
 
 
 class RolePermissionSplitTests(unittest.TestCase):
