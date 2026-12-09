@@ -467,5 +467,68 @@ class AnnouncementContractTests(unittest.TestCase):
         self.assertTrue(post.id.startswith("not_"))
 
 
+class CalendarContractTests(unittest.TestCase):
+    """活动是可单查的集合，list + show <id> 直接成立（不同于群帖）。"""
+
+    def setUp(self):
+        authorization = ModuleType(f"{_pkg_ctx.PKG}.services.authorization")
+        async def authorize(*args, **kwargs):
+            raise AssertionError("contract tests must not authorize")
+        authorization.authorize = authorize
+        utils = ModuleType(f"{_pkg_ctx.PKG}.utils")
+        utils.get_vrc_client = lambda: None
+        self.patch = patch.dict(sys.modules, {
+            f"{_pkg_ctx.PKG}.services.authorization": authorization,
+            f"{_pkg_ctx.PKG}.utils": utils,
+        })
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.adapter = _pkg_ctx.load("services/vrc_adapter.py")
+
+    def test_calendar_paths_are_not_under_groups(self):
+        """日历在 /calendar/{groupId} 下，不在 /groups/ 命名空间。"""
+        path, _ = self.adapter._transport("get_group_calendar_events",
+                                          {"group_id": "grp_a", "n": 20, "offset": 0})
+        self.assertEqual(path, "/calendar/grp_a")
+        path, _ = self.adapter._transport("get_group_calendar_event",
+                                          {"group_id": "grp_a", "event_id": "cal_1"})
+        self.assertEqual(path, "/calendar/grp_a/cal_1")
+
+    def test_optional_params_are_omitted_when_absent(self):
+        """None 与“未提供”等价，不能把 null 塞进查询串。"""
+        _, kwargs = self.adapter._transport("get_group_calendar_events",
+                                            {"group_id": "grp_a", "n": 20, "offset": 0,
+                                             "after": None, "sort": None, "month_date": None})
+        self.assertEqual(kwargs["params"], {"n": 20, "offset": 0})
+        _, kwargs = self.adapter._transport("get_group_calendar_events",
+                                            {"group_id": "grp_a", "n": 20, "offset": 40,
+                                             "after": "2026-12-01T00:00:00Z",
+                                             "sort": "startTime_ascending", "month_date": None})
+        self.assertEqual(kwargs["params"]["after"], "2026-12-01T00:00:00Z")
+        self.assertEqual(kwargs["params"]["sort"], "startTime_ascending")
+        self.assertNotIn("date", kwargs["params"])
+
+    def test_event_id_prefix_is_cal(self):
+        validate = self.adapter._validate
+        self.assertTrue(validate("get_group_calendar_event",
+                                 {"group_id": "grp_a", "event_id": "cal_abc-1"}))
+        # 不能拿帖子 ID 或角色 ID 混用。
+        self.assertFalse(validate("get_group_calendar_event",
+                                  {"group_id": "grp_a", "event_id": "not_abc"}))
+        self.assertFalse(validate("get_group_calendar_event",
+                                  {"group_id": "grp_a", "event_id": "grol_x"}))
+
+    def test_calendar_event_fields_parsed(self):
+        event = models.CalendarEvent(
+            id="cal_1", title="Party", category="music", accessType="group",
+            startsAt="2026-12-25T12:00:00.000Z", endsAt="2026-12-25T14:00:00.000Z",
+            isDraft=False, roleIds=["grol_r"], platforms=["standalonewindows"])
+        self.assertEqual(event.id, "cal_1")
+        self.assertEqual(event.category, "music")
+        self.assertEqual(event.accessType, "group")
+        self.assertEqual(event.roleIds, ["grol_r"])
+        self.assertFalse(event.isDraft)
+
+
 if __name__ == "__main__":
     unittest.main()

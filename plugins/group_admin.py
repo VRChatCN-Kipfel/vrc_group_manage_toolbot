@@ -663,16 +663,74 @@ gposts_cmd = on_command("gposts", priority=5, block=True)
 
 _GPOSTS_USAGE = (
     "用法: #gposts [群目标] <子命令>\n"
-    "  list [页] [public_only=true] [contains=...]   列出群帖\n"
+    "  list [页] [public_only=true] [contains=...]   列出群帖（ID/标题/摘要/长度/时间）\n"
+    "  show <帖子ID>                         查看单帖全文\n"
     "  add  [public] [notify] [role=grol_x] <标题>\\n<正文>    发布\n"
-    "  edit <帖子ID> <标题>\\n<正文>                    整篇覆盖\n"
-    "  del  <帖子ID>                                   删除\n"
+    "  edit <帖子ID> [public] [notify] [role=] <标题>\\n<正文>  整篇覆盖\n"
+    "  del  <帖子ID>                                  删除\n"
     "说明：edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"
 )
+
+# 列表里每条正文最多铺这么多字，避免长帖把聊天刷屏。
+POST_SUMMARY_CHARS = 60
+
+_POST_LIST_FETCH = 20
 
 
 def _post_scope(visibility):
     return "公开可见" if visibility == "public" else "仅群内"
+
+
+def _one_line(text, limit=POST_SUMMARY_CHARS):
+    """压成单行摘要；换行会破坏列表排版，先折叠成空格。"""
+    flat = " ".join((text or "").split())
+    return flat if len(flat) <= limit else flat[:limit] + "…"
+
+
+def _post_detail(post, group_id):
+    """单帖全文。列表只给摘要，正文靠 show 看。"""
+    lines = [f"群 {group_id} 的帖子",
+             f"ID：{post.id}",
+             f"标题：{post.title or '（空）'}",
+             f"可见范围：{_post_scope(post.visibility)}"]
+    if post.roleIds:
+        lines.append("限定角色：" + ", ".join(post.roleIds))
+    if post.authorId:
+        lines.append(f"作者：{post.authorId}")
+    if post.createdAt:
+        lines.append(f"创建：{post.createdAt}")
+    if post.updatedAt and post.updatedAt != post.createdAt:
+        lines.append(f"更新：{post.updatedAt}")
+    if post.imageUrl:
+        lines.append(f"配图：{post.imageUrl}")
+    lines.append(f"正文（{len(post.text or '')} 字）：")
+    lines.append(post.text or "（空）")
+    return "\n".join(lines)
+
+
+async def _fetch_post(bot, event, action, group_id, post_id):
+    """没有单帖 GET 端点，只能在列表里翻找目标 ID。
+
+    getGroupPosts 支持 n/offset，但没有按 ID 过滤；因此按页扫描到命中或到尾。
+    页数与条目都有上限，避免这里变成无界抓取。
+    """
+    client = get_vrc_client()
+    offset, scanned = 0, 0
+    for _ in range(5):  # 至多 5 页 × 20 条
+        ok, data, err = await call_authorized(bot, event, action, group_id,
+            client.get_group_posts, group_id, n=_POST_LIST_FETCH, offset=offset)
+        if not ok:
+            return None, err or "获取群帖失败"
+        if not data:
+            break
+        for post in data:
+            if post.id == post_id:
+                return post, None
+        scanned += len(data)
+        if len(data) < _POST_LIST_FETCH:
+            break
+        offset += _POST_LIST_FETCH
+    return None, f"未在前 {scanned} 条帖子中找到 {post_id}"
 
 
 def _take_post_options(text, *, allow_page):
@@ -701,10 +759,11 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
     head = remainder.split(maxsplit=1)
     sub = (head[0].lower() if head else "") or "list"
     tail = head[1] if len(head) > 1 else ""
-    if sub not in {"list", "add", "edit", "del"}:
+    if sub not in {"list", "show", "add", "edit", "del"}:
         await matcher.finish(format_error("未知子命令", _GPOSTS_USAGE))
 
-    action = {"list": "gposts", "add": "gpost", "edit": "gpost_edit", "del": "gpost_del"}[sub]
+    action = {"list": "gposts", "show": "gposts", "add": "gpost",
+              "edit": "gpost_edit", "del": "gpost_del"}[sub]
     matcher.action = action
     prefix = (selector + " ") if selector else ""
 
@@ -721,21 +780,44 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
             public_only = "public_only=true" in tail
             options["public_only"] = public_only
         success, data, error = await call_authorized(bot, event, "gposts", group_id,
-            get_vrc_client().get_group_posts, group_id, n=20, offset=(page-1)*20,
+            get_vrc_client().get_group_posts, group_id, n=_POST_LIST_FETCH,
+            offset=(page-1)*_POST_LIST_FETCH,
             **({"public_only": public_only} if public_only is not None else {}))
         if not success:
             await matcher.finish(format_error(error or "获取群帖失败"))
         if not data:
             await matcher.finish(f"群 {group_id} 当前没有帖子。\n发布：#gposts add <标题>\\n<正文>")
-        view = page_view(data, page, 20, contains=contains, scope="远端帖子当前页")
+        view = page_view(data, page, _POST_LIST_FETCH, contains=contains, scope="远端帖子当前页")
         msg = f"群 {group_id} 的帖子，第{page}页\n"
         for post in view.items:
-            msg += f"• {post.title}（{_post_scope(post.visibility)}）\n  {post.id}\n"
-            if post.createdAt:
-                msg += f"  {post.createdAt}\n"
+            msg += (f"• {post.title or '（无标题）'}（{_post_scope(post.visibility)}"
+                    f"·{len(post.text or '')}字）\n"
+                    f"  {post.id}\n")
+            summary = _one_line(post.text)
+            if summary:
+                msg += f"  {summary}\n"
+            when = post.updatedAt or post.createdAt
+            if when:
+                msg += f"  {when}\n"
         msg += page_footer(view, "gposts", group_id, contains, options)
-        msg += "\n改：#gposts edit <帖子ID> <标题>\\n<正文>　删：#gposts del <帖子ID>"
+        msg += ("\n看全文：#gposts show <帖子ID>"
+                "\n改：#gposts edit <帖子ID> <标题>\\n<正文>"
+                "　删：#gposts del <帖子ID>")
         await send_long_message(matcher, msg)
+        return
+
+    # ── show ──
+    if sub == "show":
+        post_id = tail.strip().split()[0] if tail.strip() else ""
+        if not post_id.startswith("not_"):
+            await matcher.finish(format_error("帖子 ID 应以 not_ 开头",
+                                              "取自 #gposts list"))
+        group_id, _ = await select_target(bot, event, matcher, "gposts", selector or "")
+        matcher.target = group_id
+        post, error = await _fetch_post(bot, event, "gposts", group_id, post_id)
+        if post is None:
+            await matcher.finish(format_error(error or "帖子未找到"))
+        await send_long_message(matcher, _post_detail(post, group_id))
         return
 
     # ── add ──
@@ -836,3 +918,130 @@ async def handle_gposts_confirm(bot: Bot, event: MessageEvent, state: T_State,
         msg = (format_success(f"帖子已删除：{state['post_id']}")
                if success else format_error(error or "删除失败"))
     await matcher.finish(msg)
+
+
+# ── gcal（群活动） ──
+# 活动是真正的集合：有列表端点，也有按 cal_ ID 单查的端点，所以 list + show <id>
+# 直接成立，不需要像群帖那样在列表里翻找。
+
+gcal_cmd = on_command("gcal", priority=5, block=True)
+
+_GCAL_USAGE = (
+    "用法: #gcal [群目标] <子命令>\n"
+    "  list [页] [after=<ISO时间>] [sort=startTime_ascending]   列出活动\n"
+    "  show <活动ID>                        查看单场活动详情\n"
+    "说明：活动 ID 以 cal_ 开头，取自 list 输出。"
+)
+
+_GCAL_FETCH = 20
+
+
+def _cal_when(event):
+    """把 ISO 时间压成 MM-DD HH:MM（UTC），不带年份与毫秒。"""
+    for key in ("startsAt", "endsAt"):
+        raw = getattr(event, key, None)
+        if not isinstance(raw, str) or len(raw) < 16:
+            continue
+        return f"{raw[5:10]} {raw[11:16]}"
+    return "时间未定"
+
+
+def _cal_draft(event):
+    return "（草稿）" if event.isDraft else ""
+
+
+def _cal_detail(event, group_id):
+    lines = [f"群 {group_id} 的活动",
+             f"ID：{event.id}",
+             f"标题：{event.title or '（无标题）'}{_cal_draft(event)}",
+             f"时间：{_cal_when(event)} UTC"]
+    if event.endsAt and event.startsAt:
+        lines.append(f"结束：{event.endsAt[5:16].replace('T', ' ')} UTC")
+    if event.category:
+        lines.append(f"分类：{event.category}")
+    if event.accessType:
+        lines.append(f"可见范围：{'公开' if event.accessType == 'public' else '仅群内'}")
+    if event.roleIds:
+        lines.append("限定角色：" + ", ".join(event.roleIds))
+    if event.platforms:
+        lines.append("平台：" + ", ".join(event.platforms))
+    if event.languages:
+        lines.append("语言：" + ", ".join(event.languages))
+    if event.tags:
+        lines.append("标签：" + " ".join(event.tags))
+    if event.interestedUserCount is not None:
+        lines.append(f"感兴趣：{event.interestedUserCount} 人")
+    if event.linkedInstanceCount:
+        lines.append(f"关联实例：{event.linkedInstanceCount} 个")
+    if event.imageUrl:
+        lines.append(f"配图：{event.imageUrl}")
+    if event.description:
+        lines.append(f"简介（{len(event.description)} 字）：")
+        lines.append(event.description)
+    return "\n".join(lines)
+
+
+@gcal_cmd.handle()
+async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
+                      args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["gcal_cmd"], bot, event, "gcal")
+    text = args.extract_plain_text().strip()
+    selector, remainder = split_target(text)
+    head = remainder.split(maxsplit=1)
+    sub = (head[0].lower() if head else "") or "list"
+    tail = head[1] if len(head) > 1 else ""
+    if sub not in {"list", "show"}:
+        await matcher.finish(format_error("未知子命令", _GCAL_USAGE))
+
+    if sub == "list":
+        group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
+        matcher.target = group_id
+        page, after, sort = 1, None, None
+        for token in tail.split():
+            if token.isascii() and token.isdecimal():
+                page = int(token)
+            elif token.startswith("after=") and token[6:]:
+                after = token[6:]
+            elif token.startswith("sort=") and token[5:]:
+                sort = token[5:]
+            else:
+                await matcher.finish(format_error(f"无法识别的参数：{token}", _GCAL_USAGE))
+        if not 1 <= page <= 1000:
+            await matcher.finish(format_error("页码超出范围"))
+        kwargs = {"n": _GCAL_FETCH, "offset": (page-1)*_GCAL_FETCH}
+        if after is not None:
+            kwargs["after"] = after
+        if sort is not None:
+            kwargs["sort"] = sort
+        success, data, error = await call_authorized(bot, event, "gcal", group_id,
+            get_vrc_client().get_group_calendar_events, group_id, **kwargs)
+        if not success:
+            await matcher.finish(format_error(error or "获取活动列表失败"))
+        if not data:
+            await matcher.finish(f"群 {group_id} 当前没有活动。")
+        view = page_view(data, page, _GCAL_FETCH, local=True, scope="单次响应本地分页")
+        msg = f"群 {group_id} 的活动，第{page}页\n"
+        for item in view.items:
+            parts = [f"• {item.title or '（无标题）'}{_cal_draft(item)}"]
+            parts.append(_cal_when(item))
+            if item.category:
+                parts.append(item.category)
+            msg += " · ".join(parts) + f"\n  {item.id}\n"
+            summary = _one_line(item.description)
+            if summary:
+                msg += f"  {summary}\n"
+        msg += "\n看详情：#gcal show <活动ID>"
+        await send_long_message(matcher, msg)
+        return
+
+    # ── show ──
+    event_id = tail.strip().split()[0] if tail.strip() else ""
+    if not event_id.startswith("cal_"):
+        await matcher.finish(format_error("活动 ID 应以 cal_ 开头", "取自 #gcal list"))
+    group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
+    matcher.target = group_id
+    success, detail, error = await call_authorized(bot, event, "gcal", group_id,
+        get_vrc_client().get_group_calendar_event, group_id, event_id)
+    if not success or detail is None:
+        await matcher.finish(format_error(error or f"活动 {event_id} 未找到"))
+    await send_long_message(matcher, _cal_detail(detail, group_id))

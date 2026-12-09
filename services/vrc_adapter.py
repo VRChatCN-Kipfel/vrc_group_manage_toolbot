@@ -10,7 +10,7 @@ from .message_utils import core_error
 from ..utils import get_vrc_client
 from ..utils.VRC.vrc_models import (
     User, Group, Instance, GroupMember, GroupRole, Announcement, AuditLogEntry,
-    InstanceShortName, GroupPost, GroupAnnouncement,
+    InstanceShortName, GroupPost, GroupAnnouncement, CalendarEvent,
 )
 
 # No unsupported whole-role-list PUT and no inferred system identity.
@@ -32,6 +32,8 @@ READS = {
     "get_group_posts": ({"gposts"}, [GroupPost], True),
     # 读当前公告：没有公告时接口返回空对象，不是 404。
     "get_group_announcement": ({"gannounce_read"}, GroupAnnouncement, True),
+    "get_group_calendar_events": ({"gcal"}, [CalendarEvent], True),
+    "get_group_calendar_event": ({"gcal"}, CalendarEvent, True),
 }
 WRITES = {
     "invite_user_to_group": ("ginvite", "success"),
@@ -83,6 +85,17 @@ def _transport(name, p):
         return group + "/requests/" + quote(p["user_id"], safe=""), {"json": {"action": "accept" if name == "respond_join_request" else "reject"}}
     if name == "create_group_announcement": return group + "/announcement", {"json": {"title": p["title"], "text": p["text"]}}
     if name == "delete_group_announcement": return group + "/announcement", {}
+    if name in {"get_group_calendar_events", "get_group_calendar_event"}:
+        # 日历不在 /groups/ 命名空间下，路径以 /calendar/{groupId} 开头。
+        base = "/calendar/" + quote(p["group_id"], safe="")
+        if name == "get_group_calendar_event":
+            return base + "/" + quote(p["event_id"], safe=""), {}
+        params = {}
+        for src, dst in (("n", "n"), ("offset", "offset"), ("after", "after"),
+                         ("sort", "sort"), ("month_date", "date")):
+            if p.get(src) is not None:
+                params[dst] = p[src]
+        return base, ({"params": params} if params else {})
     if name in {"create_instance_announcement", "get_instance_short_name"}:
         # worldId 与 instanceId 分开编码后再以冒号连接；instanceId 自身可能含
         # ~ ( ) = - 等实例标记字符，不能整段 quote。
@@ -143,6 +156,8 @@ PARAMS = {
     "create_instance_announcement": ("world_id", "instance_id", "title", "message"),
     "get_instance_short_name": ("world_id", "instance_id"),
     "get_group_announcement": ("group_id",),
+    "get_group_calendar_events": ("group_id", "n", "offset", "after", "sort", "month_date"),
+    "get_group_calendar_event": ("group_id", "event_id"),
     "get_group_posts": ("group_id", "n", "offset", "public_only"),
     # update 复用同一个 CreateGroupPostRequest（四个字段全必填），故与 create 同参。
     "create_group_post": ("group_id", "title", "text", "visibility", "notify", "role_ids"),
@@ -159,7 +174,7 @@ def _validate(name, p):
     required = set(PARAMS[name]) - {
         "n", "offset", "target_qq_group_id", "sort", "roleId", "blocked", "public_only",
         "role_ids", "age_gate", "queue_enabled", "display_name", "closed_at",
-        "hard_close",
+        "hard_close", "after", "month_date",
     }
     if "target_qq_group_id" in p and (not isinstance(p["target_qq_group_id"], str) or not p["target_qq_group_id"].isdecimal()): return False
     if name == "search_groups_strict" and (not isinstance(p.get("query"), str) or not re.fullmatch(r"[A-Z0-9]{3,6}(?:\.[0-9]{4})?", p["query"])): return False
@@ -179,6 +194,7 @@ def _validate(name, p):
         if "role_ids" in p and (not isinstance(p["role_ids"], list) or len(p["role_ids"]) > 100
                 or any(not _id(x, "grol_") for x in p["role_ids"])): return False
     if "post_id" in p and not _id(p["post_id"], "not_"): return False
+    if "event_id" in p and not _id(p["event_id"], "cal_"): return False
     if "public_only" in p and type(p["public_only"]) is not bool: return False
     if name == "create_instance":
         # 只开群实例：type 由传输层固定为 group，这里校验群内可见性与区域。

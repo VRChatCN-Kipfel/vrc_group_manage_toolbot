@@ -322,6 +322,40 @@ class GroupAnnouncement(BaseModel):
         return not self.id and not self.title and not self.text
 
 
+class CalendarEvent(BaseModel):
+    """群活动。
+
+    列表与单查共用同一 schema；id 是 cal_ 前缀。startsAt/endsAt 为 ISO8601。
+    """
+    id: str
+    title: str = ""
+    description: Optional[str] = None
+    category: Optional[str] = None          # arts/dance/music/... 共 13 类
+    accessType: Optional[str] = None        # group | public
+    startsAt: Optional[str] = None
+    endsAt: Optional[str] = None
+    isDraft: Optional[bool] = None
+    featured: Optional[bool] = None
+    roleIds: List[str] = []
+    languages: List[str] = []
+    platforms: List[str] = []
+    tags: List[str] = []
+    imageUrl: Optional[str] = None
+    ownerId: Optional[str] = None
+    interestedUserCount: Optional[int] = None
+    linkedInstanceCount: Optional[int] = None
+    occurrenceKind: Optional[str] = None    # single | series | occurrence
+    usesInstanceOverflow: Optional[bool] = None
+    closeInstanceAfterEndMinutes: Optional[int] = None
+    hostEarlyJoinMinutes: Optional[int] = None
+    guestEarlyJoinMinutes: Optional[int] = None
+    createdAt: Optional[str] = None
+    updatedAt: Optional[str] = None
+
+    class Config:
+        extra = "allow"
+
+
 class JoinRequest(BaseModel):
     userId: str
     created_at: Optional[str] = None

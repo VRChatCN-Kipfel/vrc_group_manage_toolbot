@@ -17,7 +17,7 @@ from .vrc_config import VRCConfig
 from .vrc_models import (
     User, Instance, Group, World,
     GroupMember, GroupRole, Announcement, JoinRequest, AuditLogEntry, GroupPost,
-    GroupAnnouncement,
+    GroupAnnouncement, CalendarEvent,
 )
 
 
@@ -218,6 +218,23 @@ class VRCClient:
         # 没有公告时返回空对象，不是 404；空对象的 is_empty 为 True。
         response = await self._request("GET", f"/groups/{group_id}/announcement")
         return GroupAnnouncement(**response)
+
+    async def get_group_calendar_events(self, group_id: str, n: int = 20, offset: int = 0,
+                                        *, after=None, sort=None,
+                                        month_date=None) -> List["CalendarEvent"]:
+        params = {"n": n, "offset": offset}
+        if after is not None:
+            params["after"] = after
+        if sort is not None:
+            params["sort"] = sort
+        if month_date is not None:
+            params["date"] = month_date
+        response = await self._request("GET", f"/calendar/{group_id}", params=params)
+        return [CalendarEvent(**item) for item in response]
+
+    async def get_group_calendar_event(self, group_id: str, event_id: str) -> "CalendarEvent":
+        response = await self._request("GET", f"/calendar/{group_id}/{event_id}")
+        return CalendarEvent(**response)
 
     async def create_instance(self, group_id: str, world_id: str, group_access_type: str,
                               region: str, *, role_ids=None, age_gate=None,

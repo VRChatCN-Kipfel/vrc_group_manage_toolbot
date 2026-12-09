@@ -55,6 +55,7 @@ ACTIONS = {
     "ians": Action("vrc.instance.announce", "发送房内公告", bound_group=True, category="admin"),
     "gdelannounce": Action("vrc.group.announcements.delete", "删除群公告", bound_group=True, category="admin"),
     "gposts": Action("vrc.group.posts.read", "查看群帖", bound_group=True, category="admin"),
+    "gcal": Action("vrc.group.calendar.read", "查看群活动", bound_group=True, category="admin"),
     "gpost": Action("vrc.group.posts.create", "发布群帖", bound_group=True, category="admin"),
     "gpost_edit": Action("vrc.group.posts.update", "编辑群帖", bound_group=True, category="admin"),
     "gpost_del": Action("vrc.group.posts.delete", "删除群帖", bound_group=True, category="admin"),
