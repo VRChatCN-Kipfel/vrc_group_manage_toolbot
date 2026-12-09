@@ -135,5 +135,62 @@ class PusherWiringTests(unittest.TestCase):
         self.assertNotIn("notify_vrc_events", source)
 
 
+class NotifyCommandTextTests(unittest.TestCase):
+    """状态页必须告诉用户下一步怎么改，否则看完只知道现状。"""
+
+    def setUp(self):
+        source = (ROOT / "plugins/config_manager.py").read_text(encoding="utf-8")
+        import ast
+        tree = ast.parse(source)
+        nodes = [n for n in tree.body
+                 if isinstance(n, ast.FunctionDef)
+                 and n.name in {"_notify_status", "_notify_help"}]
+        consts = [n for n in tree.body if isinstance(n, ast.Assign)
+                  and getattr(n.targets[0], "id", None) in {"_ALIAS_OF"}]
+        env = {"PUSHABLE_TYPES": PUSHABLE_TYPES,
+               "ALL_KEY": ALL_KEY,
+               "TYPE_ALIASES": TYPE_ALIASES}
+        exec(compile(ast.Module(body=consts + nodes, type_ignores=[]),
+                     "notify-text", "exec"), env)
+        self.status_fn = env["_notify_status"]
+        self.help_fn = env["_notify_help"]
+
+    def _config(self, enabled=()):
+        return type("C", (), {
+            "is_notification_enabled": lambda self_kind, kind: kind in enabled,
+        })()
+
+    def test_status_points_to_help(self):
+        text = self.status_fn(self._config())
+        self.assertIn("#bot notify help", text)
+
+    def test_status_points_to_binding_check(self):
+        """订阅了却不生效，常见原因是群没绑定。"""
+        text = self.status_fn(self._config())
+        self.assertIn("#bindgroup", text)
+
+    def test_status_still_lists_every_type(self):
+        text = self.status_fn(self._config(enabled=("group.post",)))
+        for alias in TYPE_ALIASES:
+            with self.subTest(alias=alias):
+                self.assertIn(alias, text)
+
+    def test_help_documents_all_and_single_type(self):
+        text = self.help_fn()
+        self.assertIn(f"#bot notify {ALL_KEY}", text)
+        self.assertIn("#bot notify <类型> on|off", text)
+
+    def test_help_lists_every_alias(self):
+        text = self.help_fn()
+        for alias in TYPE_ALIASES:
+            with self.subTest(alias=alias):
+                self.assertIn(alias, text)
+
+    def test_help_subcommand_is_actually_handled(self):
+        """状态页让用户用 #bot notify help，那它就必须真能执行。"""
+        source = (ROOT / "plugins/config_manager.py").read_text(encoding="utf-8")
+        self.assertIn('parts[1].lower() in {"help", "?"}', source)
+
+
 if __name__ == "__main__":
     unittest.main()

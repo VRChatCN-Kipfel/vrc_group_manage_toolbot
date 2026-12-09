@@ -39,6 +39,9 @@ def _notify_status(config):
         lines.append(f"[{mark}] {alias} — {label}")
     if not enabled:
         lines.append("（当前没有订阅任何类型）")
+    lines.append("")
+    lines.append(f"订阅不生效时请检查群绑定：#bindgroup")
+    lines.append(f"查看参数说明：#bot notify help")
     return "\n".join(lines)
 
 
@@ -68,6 +71,10 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
     if subcmd == "notify":
         if len(parts) == 1:
             await send_long_message(config_cmd, _notify_status(config))
+            return
+        # help 必须真正可用：状态页会提示用户来看它。
+        if parts[1].lower() in {"help", "?"}:
+            await send_long_message(config_cmd, _notify_help())
             return
         if len(parts) != 3:
             await config_cmd.finish(_notify_help())
