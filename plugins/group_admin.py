@@ -131,6 +131,153 @@ async def handle_gmembers(bot: Bot, event: MessageEvent, state: T_State,
     await send_long_message(gmembers_cmd, msg)
 
 
+# ── gbans / ginvites（名单类，语义与 gmembers 一致）──
+
+gbans_cmd = on_command("gbans", priority=5, block=True)
+ginvites_cmd = on_command("ginvites", priority=5, block=True)
+
+
+def _member_line(member):
+    """成员的显示行：显示名优先，缺失时回退 userId。
+
+    显示名只存在于列表接口的 user.displayName；单查用户时为 null。
+    不伪造，取不到就只给 ID。
+    """
+    name = member.display_name
+    if name and name != member.userId:
+        return f"• {name}（{member.userId}）"
+    return f"• {member.userId}"
+
+
+async def _render_member_list(bot, event, matcher, command, action, fetch,
+                              title, scope, raw_text):
+    """名单类命令的公共实现：分页 + 当前页 contains。
+
+    只读，无副作用；调用方各自决定 action 以便独立鉴权。
+    """
+    group_id, text = await select_target(
+        bot, event, matcher, action, raw_text.strip())
+    matcher.target = group_id
+    try:
+        page, contains, options = parse_page_options(text)
+    except ValueError as error:
+        await matcher.finish(str(error))
+    await require_auth(matcher)
+    success, data, error = await call_authorized(bot, event, action, group_id,
+        fetch, group_id, n=20, offset=(page - 1) * 20, **options)
+    if not success:
+        await matcher.finish(format_error(error or f"获取{title}失败"))
+    view = page_view(data, page, 20, contains=contains, scope=scope)
+    msg = f"{title}，第{page}页\n"
+    if view.items:
+        for member in view.items:
+            msg += _member_line(member) + "\n"
+    else:
+        msg += "（没有记录）\n"
+    msg += page_footer(view, command, group_id, contains, options)
+    await send_long_message(matcher, msg)
+
+
+@gbans_cmd.handle()
+async def handle_gbans(bot: Bot, event: MessageEvent, state: T_State,
+                       args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["gbans_cmd"], bot, event, "gbans")
+    await _render_member_list(bot, event, matcher, "gbans", "gbans",
+                              get_vrc_client().get_group_bans,
+                              "群封禁名单", "远端封禁列表当前页",
+                              args.extract_plain_text())
+
+
+@ginvites_cmd.handle()
+async def handle_ginvites(bot: Bot, event: MessageEvent, state: T_State,
+                          args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["ginvites_cmd"], bot, event, "ginvites")
+    await _render_member_list(bot, event, matcher, "ginvites", "ginvites",
+                              get_vrc_client().get_group_invites,
+                              "已发出的邀请（未被接受）", "远端邀请列表当前页",
+                              args.extract_plain_text())
+
+
+# ── gsearch ──
+
+gsearch_cmd = on_command("gsearch", priority=5, block=True)
+
+
+@gsearch_cmd.handle()
+async def handle_gsearch(bot: Bot, event: MessageEvent, state: T_State,
+                         args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["gsearch_cmd"], bot, event, "gsearch")
+    group_id, text = await select_target(bot, event, matcher, "gsearch",
+                                         args.extract_plain_text().strip())
+    matcher.target = group_id
+    keyword = text.strip()
+    if not 1 <= len(keyword) <= 100:
+        await matcher.finish(format_error(
+            "请提供 1–100 字符的关键词", "用法：#gsearch [群目标] <关键词>"))
+    await require_auth(matcher)
+    success, data, error = await call_authorized(bot, event, "gsearch", group_id,
+        get_vrc_client().search_group_members, group_id, keyword)
+    if not success:
+        await matcher.finish(format_error(error or "搜索成员失败"))
+    # 该接口不提供 offset：只能在单次响应内本地分页。
+    view = page_view(data, 1, 20, scope="单次响应本地分页；接口不提供 offset")
+    msg = f"群 {group_id} 中匹配「{keyword}」的成员（本次{len(data or [])}条）\n"
+    if view.items:
+        for member in view.items:
+            msg += _member_line(member) + "\n"
+    else:
+        msg += "（没有匹配的成员）\n"
+    if len(data or []) > 20:
+        msg += (f"\n单次响应共 {len(data)} 条，仅显示前 {len(view.items)} 条。"
+                "该接口不支持翻页，请缩小关键词。")
+    await send_long_message(matcher, msg)
+
+
+# ── guninvite ──
+
+guninvite_cmd = on_command("guninvite", priority=5, block=True)
+
+
+@guninvite_cmd.handle()
+async def handle_guninvite(bot: Bot, event: MessageEvent, state: T_State,
+                           args: Message = CommandArg()):
+    matcher = ProtectedMatcher(globals()["guninvite_cmd"], bot, event, "guninvite")
+    group_id, text = await select_target(bot, event, matcher, "guninvite",
+                                         args.extract_plain_text().strip())
+    matcher.target = group_id
+    parts = text.split()
+    if not parts:
+        await matcher.finish(format_error(
+            "请提供用户 ID", "用法：#guninvite [群目标] <用户ID>"))
+    user_id = parts[0]
+    if not user_id.startswith("usr_"):
+        await matcher.finish(format_error(
+            "用户 ID 应以 usr_ 开头", "取自 #ginvites 列表"))
+    state.update(group_id=group_id, user_id=user_id)
+    state["confirmation_proof"] = prepare_confirmation(
+        bot, event, "guninvite", group_id, "revoke_group_invite", group_id, user_id)
+    await matcher.send(
+        f"目标 VRChat 群：{group_id}\n将撤回发给该用户的入群邀请：{user_id}\n"
+        "撤回后需重新邀请，确认请回复 yes")
+
+
+@guninvite_cmd.got("confirm")
+async def handle_guninvite_confirm(bot: Bot, event: MessageEvent, state: T_State,
+                                   confirm: str = ArgPlainText()):
+    matcher = ProtectedMatcher(globals()["guninvite_cmd"], bot, event, "guninvite",
+                               state.get("group_id"))
+    if confirm.strip().lower() != "yes":
+        await matcher.finish("已取消")
+    await require_auth(matcher)
+    success, _, error = await call_authorized(bot, event, "guninvite",
+        state["group_id"], get_vrc_client().revoke_group_invite,
+        state["group_id"], state["user_id"],
+        _confirmation=state.get("confirmation_proof"))
+    if not success:
+        await matcher.finish(format_error(error or "撤回邀请失败"))
+    await matcher.finish(format_success(f"已撤回发给 {state['user_id']} 的入群邀请"))
+
+
 # ── ginvite ──
 
 ginvite_cmd = on_command("ginvite", priority=5, block=True)
