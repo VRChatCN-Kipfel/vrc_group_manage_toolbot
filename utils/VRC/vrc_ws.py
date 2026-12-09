@@ -20,8 +20,69 @@ from ...services.vrc_core import HandshakeError, SafeEvent
 
 
 _ALLOWED = frozenset({"friend-online", "friend-offline", "friend-location", "user-update",
-                      "user-location", "notification", "group-member-updated", "group-role-updated"})
+                      "user-location", "notification",
+                      # v2 通知承载群公告/群帖等需要展示的标题与正文，
+                      # 是唯一允许携带 payload 的类型。
+                      "notification-v2",
+                      "group-member-updated", "group-role-updated"})
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+
+# notification-v2 里允许穿过监听层的字段。其余一律丢弃：
+# data 是 open oneOf，顶层还有 imageUrl / responses 等无关内容。
+_NOTIFICATION_FIELDS = ("type", "title", "message", "link")
+_NOTIFICATION_DATA_FIELDS = (
+    "groupId", "groupName", "ownerId", "ownerName",
+    "announcementTitle", "title", "postTitle", "eventTitle",
+    "managerUserDisplayName", "ownerUserDisplayName", "transferTargetDisplayName",
+)
+_GROUP_TOKEN = re.compile(r"grp_[A-Za-z0-9-]+")
+
+
+def _notification_payload(content):
+    """按白名单裁剪 notification-v2，并定位所属群。
+
+    返回 None 表示没有可用的群 ID：定位不到接收方，这条通知没有意义。
+    字段值只做浅层裁剪（只保留字符串），语义清洗在 event_payload 里做——
+    监听层不该关心“像不像本地化 key”。
+    """
+    kind = content.get("type")
+    if not isinstance(kind, str):
+        return None
+
+    data = content.get("data")
+    trimmed_data = {}
+    if isinstance(data, dict):
+        for key in _NOTIFICATION_DATA_FIELDS:
+            value = data.get(key)
+            if isinstance(value, str):
+                trimmed_data[key] = value
+
+    trimmed = {"data": trimmed_data}
+    for key in _NOTIFICATION_FIELDS:
+        value = content.get(key)
+        if isinstance(value, str):
+            trimmed[key] = value
+
+    # 优先取 data 里的群 ID，其次从 link 的 "group:grp_xxx" 里解析。
+    group_id = None
+    for key in ("groupId", "ownerId"):
+        candidate = trimmed_data.get(key)
+        if isinstance(candidate, str) and _GROUP_TOKEN.fullmatch(candidate):
+            group_id = candidate
+            break
+    if group_id is None:
+        link = trimmed.get("link")
+        if isinstance(link, str):
+            for match in _GROUP_TOKEN.finditer(link):
+                group_id = match.group(0)
+                break
+    if group_id is None:
+        return None
+
+    trimmed["groupId"] = group_id
+    return trimmed
+
+
 # websockets may log request URLs even at DEBUG; isolate and disable its logger.
 _WIRE_LOG = logging.Logger("vrc_ws_transport", level=logging.CRITICAL)
 _WIRE_LOG.disabled = True
@@ -175,10 +236,26 @@ class VRCWebSocket:
             if not isinstance(content, dict):
                 self.dropped += 1
                 return None
-            # Only stable identifiers escape the listener; no text/location/payload.
-            resource = next((content[k] for k in ("userId", "groupId", "id")
-                             if isinstance(content.get(k), str) and _ID.fullmatch(content[k])), None)
-            return SafeEvent(data["type"], generation, resource_id=resource)
+            # group-member-updated / group-role-updated 把标识嵌在 member / role 里，
+            # 只在顶层找会永远取不到。
+            probe = content
+            for nested in ("member", "role"):
+                inner = content.get(nested)
+                if isinstance(inner, dict):
+                    probe = inner
+                    break
+            resource = next((probe[k] for k in ("groupId", "userId", "id")
+                             if isinstance(probe.get(k), str) and _ID.fullmatch(probe[k])), None)
+            payload = None
+            if data["type"] == "notification-v2":
+                # 仅此类型携带展示内容，且只取白名单字段。
+                payload = _notification_payload(content)
+                if payload is None:
+                    # 拿不到群 ID 的通知对我们没有用途（定位不到接收群）。
+                    self.dropped += 1
+                    return None
+                resource = payload.get("groupId") or resource
+            return SafeEvent(data["type"], generation, resource_id=resource, payload=payload)
         except (ValueError, TypeError, RecursionError):
             self.dropped += 1
             return None

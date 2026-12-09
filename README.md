@@ -268,6 +268,27 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 
 `#bot` 要求 `vrc.config.manage`，可由运行时用户或权限组授权。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
 
+`#bot switch` 可用项：`admin_ops`、`user_bind`、`vrc_events`（VRChat 通知推送，默认关）。
+
+### VRChat 通知推送
+
+开启后，bot 会把 VRChat 侧的**群相关通知**转发到绑定了该群的 QQ 群：
+
+| 通知类型 | 说明 |
+|---|---|
+| `group.announcement` | 群公告 |
+| `group.post` | 群帖 |
+| `group.event.created` / `group.event.starting` | 新建群活动 / 活动即将开始 |
+| `group.invite` / `group.joinRequest` | 群邀请 / 入群申请 |
+| `group.transfer` / `group.informative` | 群转让 / 群通知 |
+| `event.announcement` | 活动公告（与群相关，不带 `group.` 前缀） |
+
+开启方式：`#bot switch vrc_events on`（需先 `#bindgroup` 绑定）。
+
+> **为什么用 `notification-v2` 而不是 `group-*` 事件**：WS 的群事件只有 `group-joined` / `group-left` / `group-member-updated` / `group-role-updated` 四种，它们只说明「某事变了」——`group-member-updated` 的规范原文是 "the user's group membership changes"，指的是**你自己**的成员身份。这些事件不带内容，推不出有价值的信息。`notification-v2` 才带群公告/群帖的标题与正文。
+
+> **推送的边界**：它不是命令响应，**没有可信的 QQ 事件上下文**，因此不走授权链，只读取已缓存的「VRC 群 → QQ 群」绑定关系。内容经过两道裁剪：监听层只留白名单字段（`type`/`title`/`message`/`link` 与 `data` 里若干具名键），提取层再清洗——规范里有 `titleKey`/`messageKey` 暗示顶层字段可能是本地化模板 key，**看起来像 key 就丢弃**，宁可少展示也不把 `notification.group.post.title` 发到群里。没有在线 bot 时直接跳过，不排队重放。
+
 详细配置、节点、限时授权和迁移步骤见 [配置指南](CONFIG_GUIDE.md)。
 
 ---

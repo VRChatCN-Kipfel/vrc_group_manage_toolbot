@@ -25,6 +25,8 @@ COMMAND_DEFAULTS = {
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,
         "gcal": True, "gcal_add": False, "gcal_edit": False, "gcal_del": False,
+        # 被动推送开关，默认关；由 #bot switch vrc_events on 开启。
+        "vrc_events": False,
         "gcreate": False, "gclose": False,
         "welcome": True, "welcome_set": True,
     }.items()
@@ -41,6 +43,8 @@ class GroupConfig(BaseModel):
     qq_group_id: str
     default_vrc_group: Optional[str] = None
     notify_enabled: bool = False  # 旧通知字段保留，不作为欢迎发送总闸
+    # VRChat 通知（群公告/群帖/群活动等）推送到本群。默认关闭：主动推送。
+    notify_vrc_events: bool = False
     admin_ops_enabled: bool = True
     allow_user_bind: bool = True
     welcome_message: Optional[str] = None

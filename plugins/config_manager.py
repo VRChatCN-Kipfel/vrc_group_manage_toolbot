@@ -51,9 +51,10 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
             await config_cmd.finish("用法：#bot enable|disable <已知命令>；使用 #bot list 查看列表")
         config.set_command_enabled(parts[1], subcmd == "enable")
     elif subcmd == "switch":
-        switches = {"admin_ops": "admin_ops_enabled", "user_bind": "allow_user_bind"}
+        switches = {"admin_ops": "admin_ops_enabled", "user_bind": "allow_user_bind",
+                    "vrc_events": "notify_vrc_events"}
         if len(parts) != 3 or parts[1] not in switches or parts[2].lower() not in {"on", "off"}:
-            await config_cmd.finish("用法：#bot switch admin_ops|user_bind on|off")
+            await config_cmd.finish("用法：#bot switch admin_ops|user_bind|vrc_events on|off")
         setattr(config, switches[parts[1]], parts[2].lower() == "on")
     elif subcmd == "reset":
         if len(parts) > 2 or (len(parts) == 2 and parts[1] not in COMMAND_DEFAULTS):
