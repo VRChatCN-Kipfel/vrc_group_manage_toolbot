@@ -668,13 +668,57 @@ _GPOSTS_USAGE = (
     "  add  [public] [notify] [role=grol_x] <标题>\\n<正文>    发布\n"
     "  edit <帖子ID> [public] [notify] [role=] <标题>\\n<正文>  整篇覆盖\n"
     "  del  <帖子ID>                                  删除\n"
-    "说明：edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"
+    "说明：帖子 ID 可用开头几位（至少 4 位，如 show 3fa1），"
+    "唯一命中才执行；有歧义会列出候选让你补全。"
+    "edit 要求标题与正文都给全（接口 schema 如此），无法只改其一。"
 )
 
 # 列表里每条正文最多铺这么多字，避免长帖把聊天刷屏。
 POST_SUMMARY_CHARS = 60
 
 _POST_LIST_FETCH = 20
+
+# 前缀匹配至少要这么多位（不含 not_ 前缀），否则太容易撞车。
+MIN_ID_PREFIX = 4
+
+
+class IdMatchError(ValueError):
+    """前缀解析失败：既可能没命中，也可能一次命中多条。"""
+
+    def __init__(self, message, candidates=()):
+        self.candidates = tuple(candidates)
+        super().__init__(message)
+
+
+def _resolve_id_prefix(candidates, text, prefix, label):
+    """把用户输入的 ID 或 ID 前缀解析成唯一 ID。
+
+    只接受“唯一命中”：命中多条时拒绝并列出候选，绝不取第一个。写操作（edit/del）
+    尤其不能靠猜，否则就是删错东西。
+    """
+    token = (text or "").strip()
+    if not token:
+        raise IdMatchError(f"请提供{label} ID，或它的开头几位")
+    ids = [c for c in candidates if isinstance(c, str) and c.startswith(prefix)]
+    # 1) 完整 ID 直接命中
+    if token in ids:
+        return token
+    # 2) 前缀匹配（用户可能省略了前缀，补上再比）
+    probe = token if token.startswith(prefix) else prefix + token
+    bare = probe[len(prefix):]
+    if len(bare) < MIN_ID_PREFIX and probe.startswith(prefix):
+        # 完整 ID 已在上面处理；这里只剩过短的前缀。
+        raise IdMatchError(
+            f"{label} ID 前缀至少 {MIN_ID_PREFIX} 位（不含 {prefix}）",
+            [i for i in ids if i.startswith(probe)])
+    hits = [i for i in ids if i.startswith(probe)]
+    if not hits:
+        raise IdMatchError(f"没有匹配 {probe} 的{label}")
+    if len(hits) > 1:
+        raise IdMatchError(
+            f"{probe} 匹配到 {len(hits)} 个{label}，请再输入几位",
+            sorted(hits))
+    return hits[0]
 
 
 def _post_scope(visibility):
@@ -708,29 +752,47 @@ def _post_detail(post, group_id):
     return "\n".join(lines)
 
 
-async def _fetch_post(bot, event, action, group_id, post_id):
-    """没有单帖 GET 端点，只能在列表里翻找目标 ID。
+async def _scan_posts(bot, event, action, group_id):
+    """扫最近若干页帖子，返回 (posts, scanned, error)。
 
-    getGroupPosts 支持 n/offset，但没有按 ID 过滤；因此按页扫描到命中或到尾。
-    页数与条目都有上限，避免这里变成无界抓取。
+    上限 5 页 × 20 条，避免无界抓取；足够覆盖日常可操作范围。
     """
     client = get_vrc_client()
-    offset, scanned = 0, 0
-    for _ in range(5):  # 至多 5 页 × 20 条
+    offset, collected = 0, []
+    for _ in range(5):
         ok, data, err = await call_authorized(bot, event, action, group_id,
             client.get_group_posts, group_id, n=_POST_LIST_FETCH, offset=offset)
         if not ok:
-            return None, err or "获取群帖失败"
+            return [], len(collected), err or "获取群帖失败"
         if not data:
             break
-        for post in data:
-            if post.id == post_id:
-                return post, None
-        scanned += len(data)
+        collected.extend(data)
         if len(data) < _POST_LIST_FETCH:
             break
         offset += _POST_LIST_FETCH
-    return None, f"未在前 {scanned} 条帖子中找到 {post_id}"
+    return collected, len(collected), None
+
+
+async def _resolve_post(bot, event, action, group_id, token):
+    """把 ID 或 ID 前缀解析成 (post, error)。
+
+    没有单帖 GET 端点，只能翻列表。前缀命中多条时返回错误并附候选，
+    调用方必须让用户补全，不能自行挑一个——edit/del 尤其不能猜。
+    """
+    posts, scanned, error = await _scan_posts(bot, event, action, group_id)
+    if error:
+        return None, error
+    try:
+        resolved = _resolve_id_prefix([p.id for p in posts], token, "not_", "帖子")
+    except IdMatchError as exc:
+        message = str(exc)
+        if exc.candidates:
+            message += "\n候选：\n" + "\n".join(exc.candidates[:10])
+        return None, f"{message}（已扫描 {scanned} 条）"
+    for post in posts:
+        if post.id == resolved:
+            return post, None
+    return None, f"帖子 {resolved} 已不在列表中"
 
 
 def _take_post_options(text, *, allow_page):
@@ -808,13 +870,9 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
 
     # ── show ──
     if sub == "show":
-        post_id = tail.strip().split()[0] if tail.strip() else ""
-        if not post_id.startswith("not_"):
-            await matcher.finish(format_error("帖子 ID 应以 not_ 开头",
-                                              "取自 #gposts list"))
         group_id, _ = await select_target(bot, event, matcher, "gposts", selector or "")
         matcher.target = group_id
-        post, error = await _fetch_post(bot, event, "gposts", group_id, post_id)
+        post, error = await _resolve_post(bot, event, "gposts", group_id, tail)
         if post is None:
             await matcher.finish(format_error(error or "帖子未找到"))
         await send_long_message(matcher, _post_detail(post, group_id))
@@ -845,18 +903,23 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
     # ── edit / del ──
     parts = tail.split(maxsplit=1)
     if not parts:
-        await matcher.finish(format_error("请提供帖子 ID", _GPOSTS_USAGE))
-    post_id = parts[0]
-    if not post_id.startswith("not_"):
-        await matcher.finish(format_error("帖子 ID 应以 not_ 开头", "取自 #gposts list"))
+        await matcher.finish(format_error("请提供帖子 ID 或它的开头几位", _GPOSTS_USAGE))
     group_id, _ = await select_target(bot, event, matcher, action, selector or "")
     matcher.target = group_id
+    # edit/del 是写操作：前缀必须唯一命中，歧义一律拒绝，绝不取第一个。
+    target_post, error = await _resolve_post(bot, event, action, group_id, parts[0])
+    if target_post is None:
+        await matcher.finish(format_error(error or "帖子未找到"))
+    post_id = target_post.id
     state.update(group_id=group_id, sub=sub, post_id=post_id)
 
     if sub == "del":
         state["confirmation_proof"] = prepare_confirmation(
             bot, event, "gpost_del", group_id, "delete_group_post", group_id, post_id)
-        await matcher.send(f"目标 VRChat 群：{group_id}\n将删除帖子：{post_id}")
+        await matcher.send(
+            f"目标 VRChat 群：{group_id}\n"
+            f"将要删除：{target_post.title or '（无标题）'}\n"
+            f"ID：{post_id}")
         return
 
     visibility, notify, role_ids, _, body = _take_post_options(
@@ -874,7 +937,8 @@ async def handle_gposts(bot: Bot, event: MessageEvent, state: T_State,
         bot, event, "gpost_edit", group_id, "update_group_post",
         group_id, post_id, title, content, visibility, notify, role_ids)
     await matcher.send(
-        f"目标 VRChat 群：{group_id}\n帖子：{post_id}\n"
+        f"目标 VRChat 群：{group_id}\n"
+        f"将覆盖：{target_post.title or '（无标题）'}（{post_id}）\n"
         f"可见范围：{_post_scope(visibility)}\n标题：{title}\n内容：{content}")
 
 
@@ -930,7 +994,8 @@ _GCAL_USAGE = (
     "用法: #gcal [群目标] <子命令>\n"
     "  list [页] [after=<ISO时间>] [sort=startTime_ascending]   列出活动\n"
     "  show <活动ID>                        查看单场活动详情\n"
-    "说明：活动 ID 以 cal_ 开头，取自 list 输出。"
+    "说明：活动 ID 可用开头几位（至少 4 位），唯一命中才执行；"
+    "有歧义会列出候选让你补全。"
 )
 
 _GCAL_FETCH = 20
@@ -1035,11 +1100,22 @@ async def handle_gcal(bot: Bot, event: MessageEvent, state: T_State,
         return
 
     # ── show ──
-    event_id = tail.strip().split()[0] if tail.strip() else ""
-    if not event_id.startswith("cal_"):
-        await matcher.finish(format_error("活动 ID 应以 cal_ 开头", "取自 #gcal list"))
     group_id, _ = await select_target(bot, event, matcher, "gcal", selector or "")
     matcher.target = group_id
+    # 活动有真正的单查端点，但用户可能只给前缀：先取一页候选做消歧，
+    # 唯一命中后才发起单查请求。
+    token = tail.strip().split()[0] if tail.strip() else ""
+    success, page_data, error = await call_authorized(bot, event, "gcal", group_id,
+        get_vrc_client().get_group_calendar_events, group_id, n=_GCAL_FETCH, offset=0)
+    if not success:
+        await matcher.finish(format_error(error or "获取活动列表失败"))
+    try:
+        event_id = _resolve_id_prefix([e.id for e in (page_data or [])], token, "cal_", "活动")
+    except IdMatchError as exc:
+        message = str(exc)
+        if exc.candidates:
+            message += "\n候选：\n" + "\n".join(exc.candidates[:10])
+        await matcher.finish(format_error(message))
     success, detail, error = await call_authorized(bot, event, "gcal", group_id,
         get_vrc_client().get_group_calendar_event, group_id, event_id)
     if not success or detail is None:
