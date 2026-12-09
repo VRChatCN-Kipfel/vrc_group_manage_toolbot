@@ -48,6 +48,58 @@ PUSHABLE_DATA = {
 # data 里可能承载群 ID 的键名。
 GROUP_ID_KEYS = ("groupId", "ownerId")
 
+# 订阅特殊键：对它操作等同于对所有类型操作。
+# 但 `all` 不是一个独立的总开关——展开成逐个类型写入，避免出现“两层总开关
+# 叠在一起、关了某一个却仍收不到”这种难以诊断的状态。
+ALL_KEY = "all"
+
+# 用户可用的开关别名（短名 → 规范里的完整类型）。
+# 完整类型名带点，在 QQ 命令里输入不便，故提供短别名。
+TYPE_ALIASES = {
+    "announcement": "group.announcement",
+    "post": "group.post",
+    "event": "group.event.created",
+    "event-starting": "group.event.starting",
+    "invite": "group.invite",
+    "joinrequest": "group.joinRequest",
+    "transfer": "group.transfer",
+    "informative": "group.informative",
+    "event-announcement": "event.announcement",
+}
+
+
+def resolve_type(name):
+    """把用户写的开关名解析成规范类型；未知返回 None。
+
+    先试别名，再直接比对完整类型名——两种写法都接受，避免用户必须记住
+    是 `joinrequest` 还是 `group.joinRequest`。
+    """
+    if not isinstance(name, str):
+        return None
+    token = name.strip()
+    if not token:
+        return None
+    lowered = token.lower()
+    if lowered in TYPE_ALIASES:
+        return TYPE_ALIASES[lowered]
+    for kind in PUSHABLE_TYPES:
+        if token == kind or lowered == kind.lower():
+            return kind
+    return None
+
+
+def expand_selector(name):
+    """把开关名展开成受影响的类型集合。
+
+    `all` 展开为全部类型；别名或完整名解析为单个类型；未知返回空集合。
+    这条规则只在一处实现，命令层与推送层都调它，避免两边理解不一致。
+    """
+    if isinstance(name, str) and name.strip().lower() == ALL_KEY:
+        return tuple(PUSHABLE_TYPES)
+    kind = resolve_type(name)
+    return (kind,) if kind else ()
+
+
 # 单个字段的长度上限：超出说明不是正常文案，直接丢弃。
 MAX_FIELD = 500
 # 整条推送的硬上限，防止服务端塞进异常长的内容。

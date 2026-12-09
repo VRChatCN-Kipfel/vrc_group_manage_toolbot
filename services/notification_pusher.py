@@ -92,9 +92,8 @@ class NotificationPusher:
         message = payload.text
         for qq_group in targets:
             config = self.store.get(qq_group)
-            if not getattr(config, "notify_vrc_events", False):
-                continue
-            if not config.is_command_enabled("vrc_events"):
+            # 按通知类型逐个判断；未显式订阅的类型默认不发。
+            if not config.is_notification_enabled(payload.kind):
                 continue
             try:
                 await bot.send_group_msg(group_id=int(qq_group), message=message)

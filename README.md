@@ -268,22 +268,36 @@ ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作�
 
 `#bot` 要求 `vrc.config.manage`，可由运行时用户或权限组授权。保留 `status`、`list`、`enable`、`disable`、`switch`、`reset` 业务开关功能；数字权限、临权和本地黑名单管理已退役。运行时授权统一使用 `/lp`。
 
-`#bot switch` 可用项：`admin_ops`、`user_bind`、`vrc_events`（VRChat 通知推送，默认关）。
+`#bot switch` 可用项：`admin_ops`、`user_bind`。
 
 ### VRChat 通知推送
 
-开启后，bot 会把 VRChat 侧的**群相关通知**转发到绑定了该群的 QQ 群：
+bot 会把 VRChat 侧的**群相关通知**转发到绑定了该群的 QQ 群。**默认全部关闭**，按类型逐个订阅：
 
-| 通知类型 | 说明 |
-|---|---|
-| `group.announcement` | 群公告 |
-| `group.post` | 群帖 |
-| `group.event.created` / `group.event.starting` | 新建群活动 / 活动即将开始 |
-| `group.invite` / `group.joinRequest` | 群邀请 / 入群申请 |
-| `group.transfer` / `group.informative` | 群转让 / 群通知 |
-| `event.announcement` | 活动公告（与群相关，不带 `group.` 前缀） |
+```
+#bot notify                    查看当前订阅状态
+#bot notify all on             订阅全部类型
+#bot notify announcement on    只订阅群公告
+#bot notify post off           取消群帖
+```
 
-开启方式：`#bot switch vrc_events on`（需先 `#bindgroup` 绑定）。
+可订阅的类型（短名为命令里可用的写法）：
+
+| 短名 | 通知类型 | 说明 |
+|---|---|---|
+| `announcement` | `group.announcement` | 群公告 |
+| `post` | `group.post` | 群帖 |
+| `event` | `group.event.created` | 新建群活动 |
+| `event-starting` | `group.event.starting` | 群活动即将开始 |
+| `invite` | `group.invite` | 群邀请 |
+| `joinrequest` | `group.joinRequest` | 入群申请 |
+| `transfer` | `group.transfer` | 群转让 |
+| `informative` | `group.informative` | 群通知 |
+| `event-announcement` | `event.announcement` | 活动公告（不带 `group.` 前缀） |
+
+完整类型名同样可用（`#bot notify group.post on`），两种写法等价。未知类型直接拒绝，不做模糊匹配——猜错等于悄悄改错订阅。
+
+> **为什么 `all` 只是选择器而不是总开关**：`all` 会被展开成对每种类型逐个写入，存储里只有「类型 → 开关」这一层。如果额外加一个总开关字段，两者就会叠加成两层——用户关掉某个类型却仍收不到（或反过来），又判断不出是哪层拦住的。
 
 > **为什么用 `notification-v2` 而不是 `group-*` 事件**：WS 的群事件只有 `group-joined` / `group-left` / `group-member-updated` / `group-role-updated` 四种，它们只说明「某事变了」——`group-member-updated` 的规范原文是 "the user's group membership changes"，指的是**你自己**的成员身份。这些事件不带内容，推不出有价值的信息。`notification-v2` 才带群公告/群帖的标题与正文。
 

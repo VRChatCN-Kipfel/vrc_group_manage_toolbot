@@ -39,9 +39,12 @@ def ann(**over):
 
 
 class FakeStore:
-    def __init__(self, mapping, *, notify=True, switch_on=True):
+    """最小绑定存储：vrc 群 → qq 群列表 + 逐类型订阅。"""
+
+    def __init__(self, mapping, *, subscribed=None, switch_on=True):
         self.mapping = mapping
-        self.notify = notify
+        # None 表示“全部类型都订阅”，便于默认用例。
+        self.subscribed = subscribed
         self.switch_on = switch_on
         self.cache = {}
 
@@ -51,10 +54,15 @@ class FakeStore:
     def get(self, qq_group):
         if qq_group not in self.cache:
             self.cache[qq_group] = SimpleNamespace(
-                notify_vrc_events=self.notify,
+                is_notification_enabled=self._enabled,
                 is_command_enabled=lambda key: self.switch_on,
             )
         return self.cache[qq_group]
+
+    def _enabled(self, kind):
+        if self.subscribed is None:
+            return True
+        return kind in self.subscribed
 
 
 class FakeBot:
@@ -100,13 +108,17 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.sent, [])
         self.assertEqual(self.pusher.skipped, 1)
 
-    async def test_disabled_group_is_skipped(self):
-        self.store.notify = False
-        await self.pusher._dispatch(event("notification-v2", ann()))
+    async def test_unsubscribed_type_is_skipped(self):
+        """只订阅了群公告时，群帖不该发出去。"""
+        self.store.subscribed = {"group.announcement"}
+        await self.pusher._dispatch(event("notification-v2", ann(type="group.post")))
         self.assertEqual(self.bot.sent, [])
+        # 而公告仍然会发。
+        await self.pusher._dispatch(event("notification-v2", ann()))
+        self.assertEqual(len(self.bot.sent), 2)
 
-    async def test_command_switch_off_is_skipped(self):
-        self.store.switch_on = False
+    async def test_nothing_subscribed_sends_nothing(self):
+        self.store.subscribed = set()
         await self.pusher._dispatch(event("notification-v2", ann()))
         self.assertEqual(self.bot.sent, [])
 
