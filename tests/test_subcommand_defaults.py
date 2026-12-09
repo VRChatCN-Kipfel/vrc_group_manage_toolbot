@@ -9,6 +9,7 @@
 
 import ast
 from pathlib import Path
+import re
 import unittest
 
 
@@ -198,6 +199,56 @@ class RolePermissionSplitTests(unittest.TestCase):
                 keys.add(node.value)
         self.assertNotIn("get_group_roles", keys,
                          "角色读取不应在 vrc_adapter 重复注册")
+
+
+class NoReversePermissionNodeTests(unittest.TestCase):
+    """不得再引入「授予即禁止」的反向权限节点。
+
+    vrc.access.blocked 曾经存在：true 时拒绝全部动作。它与其他节点同处
+    vrc.* 命名空间，于是 `/lp ... vrc.* true` 这种最自然的批量授权会把
+    用户误拉黑，且被拉黑后连 #bot 都被拒，无法自救。
+
+    封禁应当用 LuckPerms 的负权限（`vrc.* false`），那是引擎原生的否定
+    语义，不会与正向授权混淆。
+    """
+
+    def test_no_restriction_node_constant(self):
+        """不得再以常量或注册节点的形式引入该节点。
+
+        只查代码不查注释：authorization.py 里特意保留了说明为何移除它的
+        注释，那是给维护者看的，不该被当成违规。
+        """
+        source = (ROOT / "services/authorization.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        # 不得有名为 RESTRICTION_NODE 的赋值
+        assigned = {getattr(n.targets[0], "id", None)
+                    for n in ast.walk(tree) if isinstance(n, ast.Assign)}
+        self.assertNotIn("RESTRICTION_NODE", assigned)
+        # 不得作为 register_node 的参数出现
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "register_node":
+                for arg in node.args:
+                    with self.subTest(arg=getattr(arg, "value", None)):
+                        self.assertNotEqual(getattr(arg, "value", None), "vrc.access.blocked")
+
+    def test_every_registered_node_is_positive_semantics(self):
+        """注册的节点全部是「授予即放行」，命名上也不该暗示反向语义。"""
+        source = (ROOT / "services/authorization.py").read_text(encoding="utf-8")
+        registered = re.findall(r'Action\("(vrc\.[\w.]+)"', source)
+        self.assertTrue(registered, "未找到任何注册节点")
+        for node in registered:
+            with self.subTest(node=node):
+                lowered = node.lower()
+                for bad in ("block", "deny", "forbid", "restrict"):
+                    self.assertNotIn(bad, lowered,
+                                     f"节点 {node} 的命名暗示反向语义，容易被误授予")
+
+    def test_authorization_queries_only_the_action_node(self):
+        """授权路径只查目标节点一次，不再有前置的限制检查。"""
+        source = (ROOT / "services/authorization.py").read_text(encoding="utf-8")
+        calls = re.findall(r'check_permission_result\(bot, event, ([^)]+)\)', source)
+        self.assertEqual(len(calls), 1, f"预期只有一次权限查询，实际：{calls}")
+        self.assertIn("action.node", calls[0])
 
 
 if __name__ == "__main__":

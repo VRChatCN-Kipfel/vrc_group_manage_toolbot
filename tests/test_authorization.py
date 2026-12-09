@@ -30,7 +30,9 @@ class AuthorizationTests(unittest.TestCase):
         adapter.GroupMessageEvent = GroupEvent
         adapter.PrivateMessageEvent = PrivateEvent
         lp = ModuleType("nonebot_plugin_onebot_luckperms")
-        self.query = AsyncMock(side_effect=[self.result(False), self.result(True)])
+        # 现在每次授权只查一个节点（目标动作自身的节点）。
+        # 曾经的 vrc.access.blocked 预检查已移除，详见 services/authorization.py。
+        self.query = AsyncMock(side_effect=[self.result(True)])
         lp.check_permission_result = self.query
         self.nodes = []
         self.providers = []
@@ -68,40 +70,41 @@ class AuthorizationTests(unittest.TestCase):
     def check(self, action="gkick", event=None, **kwargs):
         return asyncio.run(self.auth.authorize(self.bot, event or GroupEvent(), action, **kwargs))
 
-    def test_allowed_group_action_uses_two_fresh_checks(self):
+    def test_allowed_group_action_uses_single_node_check(self):
         self.assertTrue(self.check()[0])
         self.assertEqual([call.args[2] for call in self.query.call_args_list],
-                         ["vrc.access.blocked", "vrc.group.kick"])
+                         ["vrc.group.kick"])
 
     def test_lookup_node_private_and_no_local_public_allow(self):
         self.assertIn("vrc.group.lookup", self.nodes)
         self.assertTrue(self.check("group_lookup", PrivateEvent())[0])
-        self.assertEqual([c.args[2] for c in self.query.call_args_list], ["vrc.access.blocked", "vrc.group.lookup"])
+        self.assertEqual([c.args[2] for c in self.query.call_args_list], ["vrc.group.lookup"])
         self.query.reset_mock()
-        self.query.side_effect = [self.result(False), self.result(False)]
-        self.assertFalse(self.check("group_lookup", PrivateEvent())[0])
-        self.query.side_effect = [self.result(True)]
+        self.query.side_effect = [self.result(False)]
         self.assertFalse(self.check("group_lookup", PrivateEvent())[0])
         async def bounded_checks():
             spec = importlib.util.spec_from_file_location("services.offline_bounded_lookup", ROOT / "services/message_utils.py")
             messages = importlib.util.module_from_spec(spec); spec.loader.exec_module(messages)
             lifecycle = messages.DeliveryLifecycle(timeout=.1)
             with patch.dict(sys.modules, {"services.authorization": self.auth}):
-                for decisions, expected in (([self.result(False), self.result(True)], True),
-                                            ([self.result(True)], False),
-                                            ([self.result(False), self.result(False)], False)):
+                for decisions, expected in (([self.result(True)], True),
+                                            ([self.result(False)], False)):
                     self.query.side_effect = decisions
                     self.assertEqual((await lifecycle.authorize(self.bot, PrivateEvent(), "group_lookup", target_qq_group_id="987"))[0], expected)
             await lifecycle.close()
             self.assertFalse(lifecycle.tasks)
         asyncio.run(bounded_checks())
 
-    def test_restriction_and_faults_deny(self):
+    def test_faults_deny(self):
+        """权限服务故障时必须拒绝，不能让请求带病通过。
+
+        原用例还覆盖 vrc.access.blocked 预检查（该节点已移除，见
+        services/authorization.py 的说明）。现在只剩目标节点这一次查询，
+        因此故障与拒绝各一例即可。
+        """
         cases = [
-            [self.result(True)],
-            [self.result(False, fault=object())],
-            [self.result(False), self.result(False)],
-            [self.result(False), self.result(False, fault=object())],
+            [self.result(False, fault=object())],   # 查询故障
+            [self.result(False)],                   # 明确无权限
         ]
         for decisions in cases:
             with self.subTest(decisions=decisions):
@@ -113,7 +116,7 @@ class AuthorizationTests(unittest.TestCase):
             self.assertFalse(self.check(action, event)[0])
         self.query.assert_not_awaited()
         self.assertTrue(self.check("vrclLogin", PrivateEvent())[0])
-        self.query.side_effect = [self.result(False), self.result(True)]
+        self.query.side_effect = [self.result(True)]
         self.assertTrue(self.check("gkick", PrivateEvent(), target_group_id="grp_other")[0])
 
     def test_missing_and_changed_binding_reject(self):
@@ -131,13 +134,14 @@ class AuthorizationTests(unittest.TestCase):
             self.assertEqual((target, remaining), ("grp_other", "usr_test"))
         asyncio.run(parse())
         self.query.reset_mock()
-        self.query.side_effect = [self.result(False), self.result(True)]
+        self.query.side_effect = [self.result(False)]
         self.config.default_vrc_group = None
         self.assertFalse(self.check()[0])
         self.query.assert_not_awaited()
         self.config.default_vrc_group = "grp_source_default"
+        self.query.side_effect = [self.result(True)]
         self.assertTrue(self.check(target_group_id="grp_other")[0])
-        self.query.side_effect = [self.result(False), self.result(True)]
+        self.query.side_effect = [self.result(True)]
         self.assertFalse(self.check(target_group_id="grp_other", expected_group_id="grp_different")[0])
 
     def test_command_and_category_switches(self):
@@ -181,13 +185,14 @@ class AuthorizationTests(unittest.TestCase):
         self.query.assert_not_awaited()
 
     def test_revocation_rechecks_each_invocation(self):
-        self.query.side_effect = [self.result(False), self.result(True), self.result(False), self.result(False)]
+        # 每次调用都重新查一次目标节点，不复用上次结果。
+        self.query.side_effect = [self.result(True), self.result(False)]
         self.assertTrue(self.check()[0])
         self.assertFalse(self.check()[0])
-        self.assertEqual(self.query.await_count, 4)
+        self.assertEqual(self.query.await_count, 2)
         async def changed_during_check(*args):
             self.config.default_vrc_group = "grp_changed"
-            return self.result(args[2] != "vrc.access.blocked")
+            return self.result(True)
         self.query.side_effect = changed_during_check
         self.assertTrue(self.check(target_group_id="grp_test")[0])
 
@@ -197,13 +202,13 @@ class AuthorizationTests(unittest.TestCase):
             seen = []
             async def checked(bot, checked_event, node):
                 seen.append(await self.providers[0](bot, checked_event, None))
-                return self.result(node != "vrc.access.blocked")
+                return self.result(True)
             self.query.side_effect = checked
             self.assertTrue((await self.auth.authorize(self.bot, event, "gkick", target_group_id="grp_other"))[0])
-            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other"}] * 2)
+            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other"}])
             seen.clear()
             self.assertTrue((await self.auth.authorize(self.bot, event, "bindgroup_manage", target_group_id="grp_other", target_qq_group_id="987654"))[0])
-            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other", "target_qq_group_id": "987654"}] * 2)
+            self.assertEqual(seen, [{"vrc_account_bound": "true", "vrc_group_id": "grp_other", "target_qq_group_id": "987654"}])
             self.assertIsNone(self.auth._target_context.get())
             # 并发调用使用不同目标，提供者在子任务中也不得串用请求上下文。
             seen_by_event = {}
@@ -211,7 +216,7 @@ class AuthorizationTests(unittest.TestCase):
                 await asyncio.sleep(0)
                 context = await self.providers[0](bot, checked_event, None)
                 seen_by_event.setdefault(id(checked_event), []).append(context["vrc_group_id"])
-                return self.result(node != "vrc.access.blocked")
+                return self.result(True)
             self.query.side_effect = concurrent_check
             first, second = GroupEvent(), GroupEvent()
             results = await asyncio.gather(
@@ -219,8 +224,8 @@ class AuthorizationTests(unittest.TestCase):
                 self.auth.authorize(self.bot, second, "gkick", target_group_id="grp_beta"),
             )
             self.assertTrue(all(result[0] for result in results))
-            self.assertEqual(seen_by_event[id(first)], ["grp_alpha", "grp_alpha"])
-            self.assertEqual(seen_by_event[id(second)], ["grp_beta", "grp_beta"])
+            self.assertEqual(seen_by_event[id(first)], ["grp_alpha"])
+            self.assertEqual(seen_by_event[id(second)], ["grp_beta"])
             self.assertIsNone(self.auth._target_context.get())
             self.auth._binding = lambda user_id: None
             self.assertEqual(await self.providers[0](self.bot, PrivateEvent(), None), {"vrc_account_bound": "false"})

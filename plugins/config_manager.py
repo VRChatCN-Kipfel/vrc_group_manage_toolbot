@@ -62,8 +62,9 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
     if subcmd in LEGACY_ACTIONS:
         await config_cmd.finish(
             "旧数字权限、全局临权及本地黑名单入口已停用，未执行修改。\n"
-            "使用 /lp 的 permission set/settemp/unset 管理业务节点；"
-            "限制标记为 vrc.access.blocked。请先查阅迁移说明，旧名单不会自动导入。"
+            "使用 /lp 的 permission set/settemp/unset 管理业务节点。\n"
+            "需要封禁某个用户时用负权限：/lp user <id> permission set vrc.* false\n"
+            "（不再有独立的限制标记节点，详见配置指南）"
         )
     config = group_config_store.get(str(event.group_id))
 

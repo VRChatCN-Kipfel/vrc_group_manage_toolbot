@@ -29,7 +29,7 @@
 /lp user 123456 permission unsettemp vrc.group.kick group_id=987654
 ```
 
-开启命令不等于授予节点；撤销直接用户节点也不等于撤销继承授权。最终结果由官方后端决定。上下文限定授权前检查并移除同节点的无上下文允许项。不要盲目授予 `vrc.*`：它也可能匹配正向限制节点导致业务被拒绝。
+开启命令不等于授予节点；撤销直接用户节点也不等于撤销继承授权。最终结果由官方后端决定。上下文限定授权前检查并移除同节点的无上下文允许项。`vrc.*` 可用于批量授权（它只匹配正常的允许节点）；若要封禁，用 `vrc.* false` 负权限，见下节。
 
 ## 业务配置命令
 
@@ -53,21 +53,42 @@
 
 ## 限制与白名单策略
 
-本项目对每个主动业务动作检查 `vrc.access.blocked`，然后检查对应允许节点：
+本项目对每个主动业务动作只检查**一个**节点：该动作对应的允许节点。
 
-- 限制节点本次结果 true：拒绝，不检查业务允许节点。
-- 限制节点 false 或 undefined：继续检查本次业务允许节点。
-- 任一查询故障：拒绝。
-- 业务允许节点必须 true；false 或 undefined 不放行。
+- 允许节点 true：放行。
+- false 或 undefined：拒绝。
+- 查询故障：拒绝（失败即收紧，不让请求带病通过）。
 
-名单本身由使用者运行时定义，不另存本地名单：
+名单本身由使用者运行时定义，不另存本地名单。
+
+### 封禁某个用户
+
+用 LuckPerms 的**负权限**——`vrc.* false` 就是拒绝全部 vrc 节点：
 
 ```text
-/lp user 123456 permission set vrc.access.blocked true group_id=987654
-/lp user 123456 permission unset vrc.access.blocked group_id=987654
+/lp user 123456 permission set vrc.* false
+/lp user 123456 permission unset vrc.*
 ```
 
-正向限制标记不是“所有 false 必须压过 true”的自定义计算器；标记自身的最终结果仍由官方继承、上下文和优先规则决定。移除标记前检查是否还从权限组继承；`unset` 与 `unsettemp` 分别删除永久和临时节点，必须提供原上下文。不要增加 `require(...) | GROUP_ADMIN` 原生旁路。
+需要限定范围时加上下文：
+
+```text
+/lp user 123456 permission set vrc.* false group_id=987654
+/lp user 123456 permission unset vrc.* group_id=987654
+```
+
+`unset` 与 `unsettemp` 分别删除永久和临时节点，必须提供原上下文。移除前检查是否还从权限组继承。
+
+### 为什么没有 `vrc.access.blocked` 节点
+
+早期版本提供过它，true 时拒绝全部动作，现已移除。原因有两条：
+
+1. **语义反向**：其他节点都是「授予即放行」，只有它「授予即封禁」，却与其他节点同处 `vrc.*` 命名空间。于是最自然的两条部署命令——`/lp group admin permission set vrc.* true`、`/lp user 某人 permission set vrc.* true`——会把它一并授予，把用户误拉黑；而被拉黑后连 `#bot` 本身都被拒，**无法通过 QQ 命令自救**。
+2. **多余**：LuckPerms 的负权限已能表达同样效果。`vrc.* false` 就是全拒，且是引擎原生的否定语义，不会与正向授权混淆。
+
+> 从旧版本迁移：确认没有用户或权限组仍持有 `vrc.access.blocked`（该节点已不注册，残留授予不生效但会干扰排查），需要封禁的改用上面的 `vrc.* false`。
+
+不要增加 `require(...) | GROUP_ADMIN` 之类的原生旁路。
 
 ## 业务节点与上下文
 
@@ -156,7 +177,7 @@ WS通过Core的完整SessionSnapshot(generation,state,revision)等待变化，�
 /lp group default permission set vrc.group.lookup true
 ```
 
-这只授予查找，不授予绑定或管理；`vrc.access.blocked`仍先检查，可用上下文缩小公开范围。未授予lookup时短码拒绝，不能本地默认放行。grp_直接canonical仍需对应业务节点。
+这只授予查找，不授予绑定或管理；可用上下文缩小公开范围。未授予lookup时短码拒绝，不能本地默认放行。grp_直接canonical仍需对应业务节点。
 
 lookup冷热缓存、selector、instances canonical检查及bindgroup初次/GET后保存前均使用authorize_bounded纯授权端口，共享有限128任务/10秒和stop所有权。closed/capacity/timeout/unavailable/permission_denied不返回缓存、不继续请求保存。绑定固定来源QQ和目标QQ，GET确认群后再次fresh授权并复查旧映射，不静默替换并发变化。未覆盖的其他非目标直接authorize不因此被宣称全项目统一生命周期。
 

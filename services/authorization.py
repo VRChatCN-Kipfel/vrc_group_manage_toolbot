@@ -75,14 +75,24 @@ ACTIONS = {
     "welcome_set": Action("vrc.welcome.manage", "管理欢迎消息", "group"),
     "bot": Action("vrc.config.manage", "管理业务配置", "group"),
 }
-RESTRICTION_NODE = "vrc.access.blocked"
 
 # OBLP 0.2.3 rejects default=True. Public lookup access must be granted by
 # the real LuckPerms default/public group policy; registration does not apply it.
 # Deployment command (not run here): /lp group default permission set vrc.group.lookup true
 for _action in ACTIONS.values():
     register_node(_action.node, _action.description, default=False)
-register_node(RESTRICTION_NODE, "正向访问限制标记；true 时拒绝全部业务动作", default=False)
+
+# 不再提供自定义的「限制标记」节点。
+# 曾经有 vrc.access.blocked，true 时拒绝全部动作。它有两个根本问题：
+#   1. 语义反向：所有其他节点「授予即放行」，只有它「授予即封禁」，
+#      混在同一个 vrc.* 命名空间下，`/lp ... vrc.* true` 会把用户误拉黑。
+#   2. 多余：LuckPerms 的负权限已能表达同样效果——`vrc.* false` 就是
+#      拒绝全部 vrc 节点，且是引擎原生的否定语义，不会与正向授权混淆。
+# 需要封禁某个用户时请用：
+#   /lp user <id> permission set vrc.* false [group_id=...]
+# 需要解除：
+#   /lp user <id> permission unset vrc.* [group_id=...]
+
 
 
 def _group_config(group_id):
@@ -217,11 +227,6 @@ async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[
                 return False, "❌ 此群已关闭绑定功能"
             # 开关用于停用来源群功能，不根据角色或目标映射授予权限。
             snapshot = (config.is_command_enabled(key), config.admin_ops_enabled, config.allow_user_bind)
-        blocked = await check_permission_result(bot, event, RESTRICTION_NODE)
-        if blocked.fault is not None:
-            return False, "❌ 权限服务暂不可用，操作未执行"
-        if blocked.allowed:
-            return False, "❌ 当前账号在此上下文中被限制访问"
         allowed = await check_permission_result(bot, event, action.node)
         if allowed.fault is not None:
             return False, "❌ 权限服务暂不可用，操作未执行"
