@@ -23,10 +23,54 @@ from nonebot.adapters.onebot.v11 import ActionFailed
 
 from .admission_intent import Intent, cfg_digest
 from .admission_store import AdmissionStore, admission_store, apply_transition
-from .admission_types import AdmissionState, DepLevel, StepKind, StepStatus
+from .admission_types import (
+    AdmissionState, CompensationStatus, DepLevel, StepKind, StepStatus,
+)
 from .group_roles import RoleError, RoleUnchanged
 
 _ROLE_OP = {StepKind.ROLE_ADD: "add", StepKind.ROLE_REMOVE: "remove"}
+
+
+@dataclass(frozen=True)
+class Compensation:
+    role_id: str
+    status: CompensationStatus
+    reason: Optional[str] = None
+
+
+def plan_compensation(admission, *, current_roles, shared) -> List[Compensation]:
+    """离群之后，哪些角色该被提议撤掉。
+
+    **只看本次准入授予过的（`op == add`）。** 被本次准入撤销过的角色一个都不
+    恢复：当初撤它是有原因的，那个原因很可能与这个人退不退群无关，恢复它不是
+    补偿，是越权复权。
+
+    `current_roles` 为 `None` 表示读不到，此时一律记 `OUTCOME_UNKNOWN`——
+    拿"读不到"当"已经不在"会让我们跳过本该处理的角色。
+
+    `shared(role_id)` 回答"除了这一条之外，还有没有仍然有效的准入宣告需要它"。
+    这个判断必须按**宣告**而不是按实测差量：B 群沿用了 A 群授的角色但自己没写过
+    `role_add` 时，B 的差量是空的，按差量判就会把 B 还在用的角色撤掉。
+    """
+    result: List[Compensation] = []
+    for item in getattr(admission, "granted_roles", ()) or ():
+        if item.get("op") != "add":
+            continue                      # 撤销过的绝不恢复
+        role_id = item.get("role_id")
+        if not role_id:
+            continue
+        if current_roles is None:
+            result.append(Compensation(role_id, CompensationStatus.OUTCOME_UNKNOWN,
+                                       "读不到当前角色集合"))
+        elif role_id not in current_roles:
+            result.append(Compensation(role_id, CompensationStatus.ALREADY_ABSENT,
+                                       "已不在角色集合"))
+        elif shared(role_id):
+            result.append(Compensation(role_id, CompensationStatus.NEEDS_REVIEW,
+                                       "另有仍在有效的准入宣告需要它"))
+        else:
+            result.append(Compensation(role_id, CompensationStatus.PROPOSED))
+    return result
 
 
 class AlreadyClaimed(RuntimeError):

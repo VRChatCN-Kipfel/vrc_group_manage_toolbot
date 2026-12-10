@@ -19,20 +19,26 @@
 import time
 import uuid
 
-from nonebot import logger, on_request
-from nonebot.adapters.onebot.v11 import Bot, GroupRequestEvent, Message, MessageSegment
+from nonebot import logger, on_notice, on_request
+from nonebot.adapters.onebot.v11 import (
+    Bot, GroupDecreaseNoticeEvent, GroupIncreaseNoticeEvent, GroupRequestEvent,
+    Message, MessageSegment, NoticeEvent,
+)
 
 from ..services.admission_evidence import (
     Evidence, RoleSnapshot, evaluate, membership_observation,
 )
-from ..services.admission_exec import AlreadyClaimed, execute
+from ..services.admission_exec import (
+    AlreadyClaimed, Compensation, execute, plan_compensation,
+)
 from ..services.admission_intent import build_intent, review_targets
 from ..services.admission_parse import parse_identity
 from ..services.admission_store import (
     PendingRequest, admission_store, apply_transition,
 )
 from ..services.admission_types import (
-    EvidenceKind, ParseKind, PendingState, StepStatus, TriggerKind, Verdict,
+    AdmissionState, CompensationStatus, EvidenceKind, ParseKind, PendingState,
+    StepStatus, TriggerKind, Verdict,
 )
 from ..services.audit import audit_admission
 from ..services.group_config import EnforceMode, group_config_store
@@ -43,11 +49,27 @@ from ..services.group_roles import RoleError, RoleService
 # 两者都只在这条流程真的要用时才取，测试也因此不必启动完整运行时。
 
 group_request = on_request(priority=5, block=False)
+group_increase = on_notice(priority=5, block=False)
+group_decrease = on_notice(priority=5, block=False)
 
 
 @group_request.handle()
 async def handle_group_request(bot: Bot, event: GroupRequestEvent):
     await process_request(bot, event)
+
+
+@group_increase.handle()
+async def handle_group_increase(bot: Bot, event: NoticeEvent):
+    if not isinstance(event, GroupIncreaseNoticeEvent):
+        return
+    await process_join(bot, event)
+
+
+@group_decrease.handle()
+async def handle_group_decrease(bot: Bot, event: NoticeEvent):
+    if not isinstance(event, GroupDecreaseNoticeEvent):
+        return
+    await process_leave(bot, event)
 
 
 def _bindings():
@@ -239,6 +261,129 @@ async def _review(bot, config, record, *, note, assurance=None):
                     verdict=assurance.verdict.value if assurance is not None else None,
                     mode=config.enforce_mode.value, detail=note)
     return []
+
+
+async def process_join(bot, event, *, store=None, config_store=None, bindings=None,
+                       clock=time.time):
+    """观察到入群。只记事实，不撤不改。"""
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    people = bindings if bindings is not None else _bindings()
+    qq_group_id, qq_user = str(event.group_id), str(event.user_id)
+    config = configs.get(qq_group_id)
+    if (not config.admission_enabled
+            and target.find_admission(qq_group_id, qq_user,
+                                      state=AdmissionState.AWAITING_JOIN) is None):
+        # 关掉准入之后，已经批准但还没见到入群的那条仍要收敛，否则它会永远挂着；
+        # 至于从没用过准入的群，不该因为一次普通入群就攒下记录。
+        return False
+
+    binding = people.get_by_qq(qq_user)
+    bound = binding is not None and binding.is_active
+    sub_type = str(getattr(event, "sub_type", ""))
+    changed = await apply_transition(
+        "join_observed", bot_id=str(bot.self_id), qq_group_id=qq_group_id,
+        qq_user=qq_user,
+        payload={"joined_at": float(event.time),
+                 "vrc_user_id": binding.vrc_user_id if bound else None,
+                 "operator_id": (str(event.operator_id)
+                                 if getattr(event, "operator_id", None) else None),
+                 "entry_path": "invite" if sub_type == "invite" else "unknown"},
+        store=target, now=clock())
+
+    if sub_type == "invite":
+        # 邀请路径的入群不是我们判断过的。准入配置对它没有发言权，但它是人做的
+        # 一次入组动作，值得让人看见。
+        text = "\n".join([f"入群方式：邀请（{qq_group_id}）",
+                          f"成员：{qq_user}",
+                          "这条入群未经准入流程判断，请确认是否预期。"])
+        for channel in review_targets(config, qq_group_id):
+            await _send(bot, channel, text)
+    return changed
+
+
+async def process_leave(bot, event, *, store=None, config_store=None, bindings=None,
+                        role_service=None, core=None, read_member=None, clock=time.time):
+    """观察到离群。失效这一条记录，然后**只生成**补偿提议。
+
+    注意这里的"离群"是 QQ 群，不是 VRChat 群组——他在 VRChat 侧的身份与角色都
+    还在，所以我们读得到他的角色集合，补偿才有意义。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    people = bindings if bindings is not None else _bindings()
+    reader = read_member if read_member is not None else _read_member
+    qq_group_id, qq_user = str(event.group_id), str(event.user_id)
+    config = configs.get(qq_group_id)
+    existing = target.find_admission(
+        qq_group_id, qq_user, state={AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE})
+    if existing is None:
+        # 没有记录就没有该撤销的东西，也不收权、不伪造一条"退群"。
+        return []
+    end_reason = str(getattr(event, "sub_type", "leave"))
+    if not await apply_transition(
+            "leave_observed", bot_id=str(bot.self_id), qq_group_id=qq_group_id,
+            qq_user=qq_user,
+            payload={"left_at": float(event.time), "end_reason": end_reason},
+            store=target, now=clock()):
+        return []
+    admission = target.find_admission(qq_group_id, qq_user,
+                                      state=AdmissionState.REVOKED)
+
+    # 全局绑定只在这人已经不在任何群里时才失效。四个群绑同一个 VRChat 组时，
+    # 退掉其中一个不等于全局解绑——另外几条 admission 仍然有效。
+    _revoke_binding_if_last(people, qq_user, target,
+                            reason=f"离开 QQ 群 {qq_group_id}（{end_reason}）",
+                            at=clock())
+
+    current_roles = None
+    if admission.vrc_group_id and admission.vrc_user_id:
+        core = core if core is not None else _core()
+        source = core.system_source(TriggerKind.GROUP_DECREASE.value,
+                                    f"leave:{qq_group_id}:{qq_user}", bot, event)
+        member, error = await reader(source, admission.vrc_group_id, admission.vrc_user_id)
+        if error is None and member is not None:
+            current_roles = frozenset(getattr(member, "roleIds", []) or [])
+
+    def shared(role_id):
+        others = [item for item in target.admissions_needing(
+            admission.vrc_group_id, admission.vrc_user_id, role_id)
+            if item.admission_id != admission.admission_id]
+        return bool(others)
+
+    proposals = plan_compensation(admission, current_roles=current_roles, shared=shared)
+    if any(item.status is not CompensationStatus.ALREADY_ABSENT for item in proposals):
+        text = _compensation_text(admission, end_reason, proposals)
+        for channel in review_targets(config, qq_group_id):
+            await _send(bot, channel, text)
+        audit_admission("review", flag=admission.linked_flag, qq_group=qq_group_id,
+                        qq_user=qq_user, vrc_group=admission.vrc_group_id,
+                        vrc_user=admission.vrc_user_id, detail="离群补偿提议")
+    return proposals
+
+
+def _revoke_binding_if_last(bindings, qq_user, store, *, reason, at):
+    """除这个 QQ 群之外没有别的有效准入时，全局绑定才失效。
+
+    判"还有没有别的群"只信自己的准入记录，不实时扫四个群的成员列表：那要四次
+    API、隐私面更大，而且对我们没记录过的老成员会给出错误答案。
+    """
+    if store.active_admissions(qq_user):
+        return False
+    return bindings.revoke(qq_user, reason=reason, at=at)
+
+
+def _compensation_text(admission, end_reason, proposals):
+    lines = [f"离群补偿建议（{end_reason}）",
+             f"本群：{admission.qq_group_id}",
+             f"VRChat：{admission.vrc_user_id or '未知'} / "
+             f"{admission.vrc_group_id or '未知'}"]
+    for item in proposals:
+        lines.append(f"- {item.role_id}：{item.status.value}"
+                     + (f"（{item.reason}）" if item.reason else ""))
+    lines.append("只撤本次准入授予的角色；本次准入撤销过的角色一律不恢复。")
+    lines.append("补偿只提议、不自动执行：撤销与授予方向相反，误撤的代价不同。")
+    return "\n".join(lines)
 
 
 async def _send(bot, target, text):

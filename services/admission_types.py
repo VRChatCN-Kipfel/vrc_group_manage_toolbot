@@ -144,3 +144,20 @@ class StepStatus(str, Enum):
     FAILED = "failed"
     SKIPPED = "skipped"
     OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+class CompensationStatus(str, Enum):
+    """这个角色**现在该不该存在** —— 回答的问题与 `StepStatus` 不同，别合并。
+
+    `ALREADY_ABSENT` 不是失败：本来就没有，不需要动。写成失败会在审计里堆出
+    一片假失败。同理 `NEEDS_REVIEW` 也不是失败，是"需要人判断"。
+
+    `PROPOSED` 是这套实现里的"待确认移除"：补偿只提议、不自动执行。设计文档里
+    对应的词是 `applied`，那要等人工确认之后才成立；这里没有那条路径，所以不
+    假装它已经发生。
+    """
+
+    PROPOSED = "proposed"
+    ALREADY_ABSENT = "already_absent"
+    NEEDS_REVIEW = "needs_review"
+    OUTCOME_UNKNOWN = "outcome_unknown"

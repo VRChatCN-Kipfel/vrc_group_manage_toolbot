@@ -123,6 +123,21 @@ class UserBindingStore:
         self._bindings.pop(str(qq_id), None)
         self._save()
 
+    def revoke(self, qq_id: str, *, reason: str, at=None) -> bool:
+        """把一条绑定置为失效并写明原因。**记录不删除。**
+
+        它是"这人绑过什么"的唯一凭据，删了以后既解释不了历史，也让重新绑定
+        失去可比对的旧记录。失效与删除是两件事。
+        """
+        record = self._bindings.get(str(qq_id))
+        if record is None or not record.is_active:
+            return False
+        record.status = BindingStatus.REVOKED
+        record.revoked_at = time.time() if at is None else at
+        record.revoked_reason = reason
+        self._save()
+        return True
+
     def cleanup_expired(self):
         """清理已过期的未确认绑定记录"""
         if not global_config.is_auto_cleanup_enabled:
