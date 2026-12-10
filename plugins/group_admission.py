@@ -261,8 +261,8 @@ def _review_text(config, record, *, note, assurance=None):
             if items:
                 lines.append(label + "：" + "、".join(item.value for item in items))
     lines.append(f"说明：{note}")
-    # 把两条命令写出来：看见这条推送的人未必是来源群的 QQ 管理员，他在客户端
-    # 根本没有"同意"的按钮。推送里不给命令，这条申请就没人能处理。
+    # 把两条命令写出来：被推送渠道的配置本身就是信任锚点——能看见这条推送的人
+    # 就是该由他处理的人；能不能执行由 OBLP 决定，不由 QQ 的管理员额度决定。
     lines.append(f"批准：#gjoinpass {record.flag}")
     lines.append(f"拒绝：#gjoinreject {record.flag}")
     return "\n".join(lines)
@@ -308,14 +308,15 @@ async def process_join(bot, event, *, store=None, config_store=None, bindings=No
                  "entry_path": "invite" if sub_type == "invite" else "unknown"},
         store=target, now=clock())
 
-    if sub_type == "invite":
-        # 邀请路径的入群不是我们判断过的。准入配置对它没有发言权，但它是人做的
-        # 一次入组动作，值得让人看见。
-        text = "\n".join([f"入群方式：邀请（{qq_group_id}）",
-                          f"成员：{qq_user}",
-                          "这条入群未经准入流程判断，请确认是否预期。"])
+    admission = target.find_admission(
+        qq_group_id, qq_user, state={AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE})
+    if admission is not None and _needs_attention(target, admission, sub_type):
+        text = _out_of_band_text(config, admission, event, sub_type)
         for channel in review_targets(config, qq_group_id):
             await _send(bot, channel, text)
+        audit_admission("review", flag=admission.linked_flag, qq_group=qq_group_id,
+                        qq_user=qq_user, vrc_group=admission.vrc_group_id,
+                        vrc_user=admission.vrc_user_id, detail="入群绕过了准入流程")
     return changed
 
 
@@ -412,9 +413,18 @@ async def run_joinpass(bot, event, flag, *, store=None, config_store=None, bindi
                        role_service=None, core=None, authorizer=None, clock=time.time) -> str:
     """人工放行一条 QQ 入群申请，并执行这条申请该有的角色变更。
 
-    评审人通常在管理处，未必是来源群的 QQ 管理员——他连在客户端点「同意」的资格
-    都没有。所以这条命令必须自己写 `set_group_add_request`，否则"多群共享审核渠道"
-    的全部意义就不存在了。
+    **信任锚点是配置，不是 QQ 群管理员身份。** 申请被推到 `review_channel`，就说明
+    该渠道已由本群管理员认定为受信任的人工锚点；能看见的人就是该由他处理的人。
+    至于他有没有资格真的执行，那是 LuckPerms（OBLP）的事，与 QQ 平台的管理员额度
+    无关——五十人的工作团队，四个群各十个管理员名额根本装不下，而 OBLP 可以把节点
+    发给任何一位工作人员。这两件事从头到尾都不相干。
+
+    也正因为如此，这条命令必须自己写 `set_group_add_request`：是 **bot 的身份**在
+    替那位工作人员批准，而他本人可能根本不在来源群的管理员名单里。多群共享审核
+    渠道的全部意义就在这里。
+
+    一个前置条件与谁敲命令无关：`set_group_add_request` 是 bot 自己在调，所以
+    bot 账号必须是来源 QQ 群的群主或管理员。
 
     写角色的 `source` 是**发起命令的人**，不是系统来源：那些写操作要过他自己的
     LuckPerms 节点，不能借"系统"的名义绕过。
@@ -515,6 +525,44 @@ async def run_joinreject(bot, event, flag, *, store=None, authorizer=None) -> st
     audit_admission("review", flag=record.flag, qq_group=record.qq_group_id,
                     qq_user=record.qq_user, detail="人工拒绝")
     return f"已拒绝 QQ {record.qq_user}（群 {record.qq_group_id}）"
+
+
+def _needs_attention(store, admission, sub_type):
+    """这次入群是不是绕过了我们的流程，值得在审核渠道里说一声。
+
+    会绕过的不止"手滑"：群管理员未必都是工作人员——对外合作时会给外部人员管理权限，
+    他们不在工作人员的群里，也不会去看准入配置。活动需要、顺手、或者纯误点，都会
+    让他们直接在客户端点同意。那一次入群我们既没有判断证据，也没有执行角色步骤，
+    而且**整个过程对审核渠道完全不可见**。所以必须让它可见。
+
+    判"是不是我们自己批的"只看申请上的处置来源：自动路径与 `#gjoinpass` 都会写，
+    两者之外就是别人在客户端点的。
+    """
+    if sub_type not in {"approve", "invite"}:
+        return False
+    if not admission.linked_flag:
+        return True      # 连申请都没匹配上，肯定不是我们批的
+    pending = store.get_pending(admission.linked_flag)
+    return getattr(pending, "disposition", None) not in {"auto", "manual_command"}
+
+
+def _out_of_band_text(config, admission, event, sub_type):
+    operator = getattr(event, "operator_id", None)
+    how = {"approve": "QQ 管理员直接在客户端同意",
+           "invite": "被邀请入群"}.get(sub_type, f"未经本 bot 的入群（{sub_type or '未知'}）")
+    executed = bool(admission.granted_roles) or bool(admission.steps)
+    lines = [f"⚠️ 入群绕过了准入流程：{how}",
+             f"本群：{admission.qq_group_id}",
+             f"成员：{admission.qq_user}",
+             f"处理人：{operator or '未知'}",
+             f"关联申请：{admission.linked_flag or '无（没匹配到任何申请）'}",
+             f"本群模式：{config.enforce_mode.value} / {config.binding_mode.value}",
+             f"角色变更：{'已记录过执行' if executed else '一步都没有执行'}"]
+    if not executed:
+        # 直说"这条申请已经用掉了"，别让人再敲一遍 #gjoinpass 白等。
+        lines.append("这条申请已记为 approved，#gjoinpass 不会再处理它；"
+                     "补角色请用 #grole，或与处理人确认是否本意。")
+    return "\n".join(lines)
 
 
 async def _send(bot, target, text):

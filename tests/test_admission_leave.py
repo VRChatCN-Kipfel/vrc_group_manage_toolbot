@@ -130,9 +130,9 @@ def binding(verified_at=5.0):
                            status="active", bound_at=1.0, revoked_reason=None)
 
 
-def increase_event(sub_type="add", time=20):
+def increase_event(sub_type="add", time=20, operator_id=None):
     return SimpleNamespace(group_id=int(QQ_GROUP), user_id=int(QQ_USER), time=time,
-                           sub_type=sub_type, operator_id=None)
+                           sub_type=sub_type, operator_id=operator_id)
 
 
 def decrease_event(sub_type="leave", time=30):
@@ -192,6 +192,15 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
     def records(self):
         return list(self.store._admissions.values())
 
+    def sent_text(self):
+        return "\n".join(str(item[1]) for item in self.bot.sent)
+
+    def put_pending(self, flag="f9"):
+        self.store.insert_pending(store_module.PendingRequest(
+            flag=flag, sub_type="add", qq_group_id=QQ_GROUP, qq_user=QQ_USER,
+            comment_raw=USER_A, parsed=parse.Parsed(types.ParseKind.OK, USER_A, "bare"),
+            received_at=1.0, review_channel=[QQ_GROUP], state=types.PendingState.PENDING))
+
     async def test_plain_join_is_recorded_without_a_channel(self):
         self.assertTrue(await self.join())
         record = self.records()[0]
@@ -201,6 +210,31 @@ class JoinTests(unittest.IsolatedAsyncioTestCase):
         # 入群通知不告诉我们这条是老成员还是漏收，不猜成 auto。
         self.assertEqual(record.entry_path, "unknown")
         self.assertEqual(self.bot.sent, [])
+
+    async def test_out_of_band_approval_is_reported_to_the_review_channel(self):
+        """群管理员未必都是工作人员：外部合作方点一下同意，我们既没判证据也没给角色。"""
+        self.put_pending()
+        await self.join(increase_event(sub_type="approve", operator_id=777))
+        text = self.sent_text()
+        self.assertIn("绕过", text)
+        self.assertIn("777", text)                    # 处理人
+        self.assertIn("一步都没有执行", text)          # 状态
+        self.assertIn("#grole", text)                 # 能怎么补
+        self.assertEqual(self.store.get_pending("f9").disposition, "manual_client")
+
+    async def test_our_own_approval_is_not_reported_as_a_bypass(self):
+        self.put_pending()
+        self.store.claim_pending("f9", "t1")
+        await store_module.apply_transition(
+            "approval_ack", bot_id="1", qq_group_id=QQ_GROUP, qq_user=QQ_USER,
+            flag="f9", payload={"token": "t1", "vrc_group_id": GROUP}, store=self.store,
+            now=2.0)
+        await self.join(increase_event(sub_type="approve", operator_id=777))
+        self.assertEqual(self.bot.sent, [])
+
+    async def test_approval_without_any_matching_request_is_reported(self):
+        await self.join(increase_event(sub_type="approve", operator_id=777))
+        self.assertIn("没匹配到任何申请", self.sent_text())
 
     async def test_invite_join_is_flagged(self):
         """邀请路径的入群不是我们判断过的，值得让人看见。"""
