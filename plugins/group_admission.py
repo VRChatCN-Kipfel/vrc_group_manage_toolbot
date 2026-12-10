@@ -565,6 +565,77 @@ def _out_of_band_text(config, admission, event, sub_type):
     return "\n".join(lines)
 
 
+# 一条申请过了多久还没有结果，就认定"我们没看到结论"。
+#
+# 这个值没有权威来源：设计文档明说 flag 的有效期由 OneBot 实现决定、适配器不做
+# 假设，要靠攒几次 expired 数据反推。24 小时是保守的初值——太短会误报，还会让
+# 后来真的入群时匹配不到申请；太长则通知来得太晚，起不到提醒作用。
+PENDING_TTL_SECONDS = 24 * 3600
+
+
+def _default_bot():
+    """取一个在线 bot。启动时可能还没有连接，所以惰性获取。"""
+    import nonebot
+    return next(iter(nonebot.get_bots().values()), None)
+
+
+def _stamp(value):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(value)))
+    except (TypeError, ValueError, OSError):
+        return "未知"
+
+
+def _expired_text(record):
+    return "\n".join([
+        "⚠️ 入群申请没有结论，已置为过期",
+        f"本群：{record.qq_group_id}",
+        f"申请人：{record.qq_user}",
+        f"申请标识：{record.flag}",
+        f"原始回答：{record.comment_raw.strip()[:200] or '（空）'}",
+        f"收到时间：{_stamp(record.received_at)}",
+        "我们这一侧从未看到它的结果：可能有人在客户端直接拒绝了，也可能一直没人处理。"
+        "这两件事在我们视角完全一样，分不出来。",
+        "若是被拒绝，那人没有进群、也没有任何角色变更；若只是没人处理，这条申请还需要一次判断。",
+        "它在我们这边已过期，#gjoinpass 不会再处理它；若仍要放行，请让申请人重新申请。",
+    ])
+
+
+async def admission_sweep(*, store=None, config_store=None, bot=None,
+                          ttl=PENDING_TTL_SECONDS, clock=time.time):
+    """把长期没有结论的申请标成过期，并逐条报到审核渠道。
+
+    **拒绝在 OneBot 侧没有任何事件。** 群管理员在客户端点了拒绝，我们这一侧什么
+    也收不到——那不是漏接，是那个信号在协议里根本不存在。所以"这条被拒了"永远
+    不可知，它唯一留下的痕迹就是申请一直停在 `pending`。把它扫出来并说一句，
+    是唯一可行的做法，而不是可以省略的收尾。
+
+    绕过同意与绕过拒绝都是绕过，差别只在影响：同意是一个人带着零角色进了群，
+    拒绝是他从没进来、什么都没变。前者在 `process_join` 里当场就报，后者只能
+    靠这里。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    flipped = target.expire_pending(older_than=ttl, now=clock())
+    if not flipped:
+        return []
+    sender = bot if bot is not None else _default_bot()
+    if sender is None:
+        logger.warning(f"[Admission] {len(flipped)} 条申请过期，但当前没有在线 bot，未推送")
+        return flipped
+    for flag in flipped:
+        record = target.get_pending(flag)
+        if record is None:
+            continue
+        config = configs.get(record.qq_group_id)
+        text = _expired_text(record)
+        for channel in review_targets(config, record.qq_group_id):
+            await _send(sender, channel, text)
+        audit_admission("review", flag=flag, qq_group=record.qq_group_id,
+                        qq_user=record.qq_user, detail="申请没有结论，已过期")
+    return flipped
+
+
 async def _send(bot, target, text):
     """发纯文本。
 
@@ -577,3 +648,31 @@ async def _send(bot, target, text):
                                  message=Message(MessageSegment.text(text)))
     except Exception as error:
         logger.warning(f"[Admission] 推送失败 group={target}: {error}")
+
+
+def _register_sweep():
+    """过期扫描必须真的跑起来。
+
+    `expire_pending` 之前没有任何调用者——申请永远不会过期，"拒绝"这条完全不可
+    观测的路径也就永远不留痕迹。注册失败要吵，不能静默：那意味着绕过拒绝的通知
+    彻底不会出现。
+    """
+    try:
+        from nonebot import get_driver
+        get_driver()      # 没有初始化的 NoneBot 就没有调度器，这是前置条件不是异常
+    except Exception:
+        # 单测直接加载插件时走这里：那里既没有调度器也没有在线 bot，注册没有意义。
+        # 生产路径上 driver 一定已经起来了（宿主先 init 再 load_plugin）。
+        logger.debug("[Admission] NoneBot 未初始化，跳过过期扫描任务注册")
+        return
+    try:
+        from ..services.scheduler_service import scheduler_service
+        scheduler_service.add_interval_task(func=admission_sweep, minutes=30,
+                                            task_id="admission_expire_sweep",
+                                            force_replace=True)
+        logger.info("[Admission] 已注册过期扫描任务（每 30 分钟）")
+    except Exception as error:
+        logger.error(f"[Admission] 过期扫描任务注册失败，绕过拒绝的通知不会出现：{error}")
+
+
+_register_sweep()

@@ -346,5 +346,61 @@ class LeaveTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(ROLE_B, self.sent_text())
 
 
+class SweepTests(unittest.IsolatedAsyncioTestCase):
+    """拒绝在 OneBot 侧没有事件：唯一留下的痕迹就是申请一直停在 pending。"""
+
+    def setUp(self):
+        store_module.admission_store._file.unlink(missing_ok=True)
+        self.store = store_module.AdmissionStore()
+        self.config = make_config(review_channel=["888"])
+        self.bot = FakeBot()
+        patcher = patch.object(plugin, "audit_admission", lambda *a, **k: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def put_pending(self, flag="stale", received_at=1.0):
+        self.store.insert_pending(store_module.PendingRequest(
+            flag=flag, sub_type="add", qq_group_id=QQ_GROUP, qq_user=QQ_USER,
+            comment_raw="我不知道",
+            parsed=parse.Parsed(types.ParseKind.MISSING, None, ""),
+            received_at=received_at, review_channel=[QQ_GROUP],
+            state=types.PendingState.PENDING))
+
+    async def sweep(self, *, ttl=100, now=1000.0, bot="hold"):
+        return await plugin.admission_sweep(
+            store=self.store, config_store=FakeConfigStore(self.config),
+            bot=self.bot if bot == "hold" else bot, ttl=ttl, clock=lambda: now)
+
+    def sent_text(self):
+        return "\n".join(str(item[1]) for item in self.bot.sent)
+
+    async def test_stale_request_is_expired_and_reported(self):
+        self.put_pending()
+        self.assertEqual(await self.sweep(), ["stale"])
+        self.assertIs(self.store.get_pending("stale").state, types.PendingState.EXPIRED)
+        text = self.sent_text()
+        self.assertIn("没有结论", text)
+        self.assertIn("stale", text)
+        self.assertIn("拒绝", text)                 # 说明可能是被拒了
+        self.assertIn("也可能一直没人处理", text)     # 不假装能分辨
+        self.assertIn("#gjoinpass 不会再处理它", text)
+        # 走 review_channel，不是来源群。
+        self.assertEqual([item[0] for item in self.bot.sent], [888])
+
+    async def test_fresh_request_is_left_alone(self):
+        self.put_pending(received_at=990.0)
+        self.assertEqual(await self.sweep(), [])
+        self.assertEqual(self.bot.sent, [])
+
+    async def test_no_online_bot_still_expires_the_record(self):
+        """没有在线 bot 时记录照样要正确，否则下次扫描会重复推送。"""
+        self.put_pending()
+        with patch.object(plugin, "_default_bot", lambda: None):
+            flipped = await self.sweep(bot=None)
+        self.assertEqual(flipped, ["stale"])
+        self.assertIs(self.store.get_pending("stale").state, types.PendingState.EXPIRED)
+        self.assertEqual(self.bot.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()
