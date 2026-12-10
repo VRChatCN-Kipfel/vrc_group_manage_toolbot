@@ -14,8 +14,6 @@
 """
 
 import asyncio
-import json
-import os
 import time
 import uuid
 from contextlib import asynccontextmanager, contextmanager
@@ -25,6 +23,7 @@ from typing import Dict, List, Optional
 from nonebot import logger
 from nonebot_plugin_localstore import get_data_dir
 
+from . import atomic_json
 from .admission_parse import Parsed
 from .admission_types import AdmissionState, LinkKind, ParseKind, PendingState
 
@@ -197,7 +196,7 @@ class AdmissionStore:
         # 错误必须传播。这两张表是"谁在什么身份下进过这个群"的唯一副本，
         # 读坏了就当空的从头攒，等于把它们全丢了。
         try:
-            data = json.loads(self._file.read_text(encoding="utf-8"))
+            data = atomic_json.loads(self._file.read_bytes())
             if not isinstance(data, dict):
                 raise ValueError("准入数据根必须是对象")
             sections = (data.get("pending", {}), data.get("admissions", {}))
@@ -211,18 +210,10 @@ class AdmissionStore:
         self._admissions = {record.admission_id: record for record in admissions}
 
     def _save(self):
-        self._file.parent.mkdir(parents=True, exist_ok=True)
-        data = {
+        atomic_json.write(self._file, {
             "pending": {k: _pending_to_dict(v) for k, v in self._pending.items()},
             "admissions": {k: _admission_to_dict(v) for k, v in self._admissions.items()},
-        }
-        temporary = self._file.with_suffix(".json.tmp")
-        try:
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                                  encoding="utf-8")
-            os.replace(temporary, self._file)
-        finally:
-            temporary.unlink(missing_ok=True)
+        })
 
     def _touch(self):
         """改完数据后调用。批量块内只记脏，出块时写一次盘。"""

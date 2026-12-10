@@ -1,5 +1,3 @@
-import json
-import os
 import time
 from enum import Enum
 from typing import Optional
@@ -7,6 +5,7 @@ from typing import Optional
 from pydantic import BaseModel
 from nonebot import logger
 from nonebot_plugin_localstore import get_data_dir
+from . import atomic_json
 from .global_config import global_config
 from .scheduler_service import scheduler_service
 
@@ -77,7 +76,7 @@ class UserBindingStore:
     def _load(self):
         if self._file.exists():
             try:
-                data = json.loads(self._file.read_text(encoding="utf-8"))
+                data = atomic_json.loads(self._file.read_bytes())
                 records = {k: _record(v) for k, v in data.items()}
                 if any(key != record.qq_id for key, record in records.items()):
                     raise ValueError("binding key and subject mismatch")
@@ -86,14 +85,7 @@ class UserBindingStore:
                 raise RuntimeError("账号绑定读取失败，禁止清空身份状态") from error
 
     def _save(self):
-        self._file.parent.mkdir(parents=True, exist_ok=True)
-        data = {k: v.model_dump() for k, v in self._bindings.items()}
-        temporary = self._file.with_suffix(".json.tmp")
-        try:
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporary, self._file)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_json.write(self._file, {k: v.model_dump() for k, v in self._bindings.items()})
 
     def get_by_qq(self, qq_id: str) -> Optional[BindingRecord]:
         return self._bindings.get(str(qq_id))

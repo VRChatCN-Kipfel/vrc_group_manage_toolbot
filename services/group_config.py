@@ -1,12 +1,12 @@
 """业务配置只保存开关和群绑定；授权由 LuckPerms 节点计算。"""
 
-import json
-import os
 from enum import Enum
 from typing import Optional, Dict, List
 
 from pydantic import BaseModel, Field
 from nonebot_plugin_localstore import get_data_dir
+
+from . import atomic_json
 
 
 class BindingMode(str, Enum):
@@ -184,7 +184,7 @@ class GroupConfigStore:
             return
         # 错误必须传播，不能清空策略并覆盖原文件。
         try:
-            data = json.loads(self._file.read_text(encoding="utf-8"))
+            data = atomic_json.loads(self._file.read_bytes())
             if not isinstance(data, dict):
                 raise ValueError("group config root must be an object")
             configs = {key: GroupConfig(**value) for key, value in data.items()}
@@ -195,14 +195,7 @@ class GroupConfigStore:
         self._configs = configs
 
     def _save(self):
-        self._file.parent.mkdir(parents=True, exist_ok=True)
-        data = {key: value.model_dump() for key, value in self._configs.items()}
-        temporary = self._file.with_suffix(".json.tmp")
-        try:
-            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temporary, self._file)
-        finally:
-            temporary.unlink(missing_ok=True)
+        atomic_json.write(self._file, {key: value.model_dump() for key, value in self._configs.items()})
 
     def get(self, qq_group_id: str) -> GroupConfig:
         key = str(qq_group_id)
