@@ -166,6 +166,7 @@ async def _admit(index, step, intent, bot, store, token, clock):
             qq_group_id=intent.qq_group_id, qq_user=intent.qq_user,
             flag=intent.flag,
             payload={"token": token, "vrc_group_id": intent.vrc_group_id,
+                     "vrc_user_id": intent.vrc_user_id,
                      "entry_path": "auto", "disposition": "auto"},
             store=store, now=clock()):
         return StepResult(index, step.kind, StepStatus.FAILED,

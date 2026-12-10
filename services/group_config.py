@@ -69,6 +69,9 @@ COMMAND_DEFAULTS = {
         # 角色三个子权限的开关随 grole 一起：关掉 grole 即整族停用。
         "grole_read": True, "grole_manage": True,
         "greject": True, "gannounce": False, "gannounce_read": True,
+        # QQ 侧入群申请的人工放行/拒绝：只在准入开启的群里才有意义，
+        # 所以默认开即可——是否真的会被用到由 admission_enabled 决定。
+        "gjoinpass": True, "gjoinreject": True,
         "gdelannounce": False, "gaudit": False,
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,

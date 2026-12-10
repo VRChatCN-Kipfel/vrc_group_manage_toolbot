@@ -307,6 +307,19 @@ class AdmissionStore:
         self._touch()
         return True
 
+    def release_claim(self, flag: str, token: str) -> bool:
+        """释放认领，让同一条申请能被重新处理。
+
+        **只在确认没有任何副作用时用**——例如对面明确拒绝了请求。结果未知时保留
+        认领：那是在告诉后来的人"这条可能已经动过，别重放"。
+        """
+        record = self._pending.get(str(flag))
+        if record is None or not record.claim or record.claim.get("token") != token:
+            return False
+        record.claim = None
+        self._touch()
+        return True
+
     def expire_pending(self, *, older_than: float, now: Optional[float] = None) -> List[str]:
         """把长期没有结果的申请标 `expired`，返回被改动的 flag。
 
@@ -518,7 +531,9 @@ def _approval_ack(store, flag, payload, qq_group_id, qq_user, now):
         admission_id=uuid.uuid4().hex,
         qq_group_id=qq_group_id, qq_user=qq_user,
         vrc_group_id=payload.get("vrc_group_id"),
-        vrc_user_id=pending.parsed.vrc_user_id,
+        # 用调用方解析出来的身份，而不是申请文本里的那一个：解析失败、身份是从
+        # 已有绑定继承来的时候，角色的确是写给那个身份的，记录必须与之一致。
+        vrc_user_id=payload.get("vrc_user_id") or pending.parsed.vrc_user_id,
         state=AdmissionState.AWAITING_JOIN,
         link=LinkKind.CONFIRMED,
         linked_flag=flag,

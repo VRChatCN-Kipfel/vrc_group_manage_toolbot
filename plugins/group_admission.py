@@ -19,11 +19,12 @@
 import time
 import uuid
 
-from nonebot import logger, on_notice, on_request
+from nonebot import logger, on_command, on_notice, on_request
 from nonebot.adapters.onebot.v11 import (
-    Bot, GroupDecreaseNoticeEvent, GroupIncreaseNoticeEvent, GroupRequestEvent,
-    Message, MessageSegment, NoticeEvent,
+    ActionFailed, Bot, GroupDecreaseNoticeEvent, GroupIncreaseNoticeEvent,
+    GroupRequestEvent, Message, MessageEvent, MessageSegment, NoticeEvent,
 )
+from nonebot.params import CommandArg
 
 from ..services.admission_evidence import (
     Evidence, RoleSnapshot, evaluate, membership_observation,
@@ -51,6 +52,8 @@ from ..services.group_roles import RoleError, RoleService
 group_request = on_request(priority=5, block=False)
 group_increase = on_notice(priority=5, block=False)
 group_decrease = on_notice(priority=5, block=False)
+joinpass_cmd = on_command("gjoinpass", priority=5, block=True)
+joinreject_cmd = on_command("gjoinreject", priority=5, block=True)
 
 
 @group_request.handle()
@@ -70,6 +73,16 @@ async def handle_group_decrease(bot: Bot, event: NoticeEvent):
     if not isinstance(event, GroupDecreaseNoticeEvent):
         return
     await process_leave(bot, event)
+
+
+@joinpass_cmd.handle()
+async def handle_joinpass(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    await joinpass_cmd.finish(await run_joinpass(bot, event, args.extract_plain_text().strip()))
+
+
+@joinreject_cmd.handle()
+async def handle_joinreject(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    await joinreject_cmd.finish(await run_joinreject(bot, event, args.extract_plain_text().strip()))
 
 
 def _bindings():
@@ -248,6 +261,10 @@ def _review_text(config, record, *, note, assurance=None):
             if items:
                 lines.append(label + "：" + "、".join(item.value for item in items))
     lines.append(f"说明：{note}")
+    # 把两条命令写出来：看见这条推送的人未必是来源群的 QQ 管理员，他在客户端
+    # 根本没有"同意"的按钮。推送里不给命令，这条申请就没人能处理。
+    lines.append(f"批准：#gjoinpass {record.flag}")
+    lines.append(f"拒绝：#gjoinreject {record.flag}")
     return "\n".join(lines)
 
 
@@ -384,6 +401,120 @@ def _compensation_text(admission, end_reason, proposals):
     lines.append("只撤本次准入授予的角色；本次准入撤销过的角色一律不恢复。")
     lines.append("补偿只提议、不自动执行：撤销与授予方向相反，误撤的代价不同。")
     return "\n".join(lines)
+
+
+def _authorizer():
+    from ..services.authorization import authorize
+    return authorize
+
+
+async def run_joinpass(bot, event, flag, *, store=None, config_store=None, bindings=None,
+                       role_service=None, core=None, authorizer=None, clock=time.time) -> str:
+    """人工放行一条 QQ 入群申请，并执行这条申请该有的角色变更。
+
+    评审人通常在管理处，未必是来源群的 QQ 管理员——他连在客户端点「同意」的资格
+    都没有。所以这条命令必须自己写 `set_group_add_request`，否则"多群共享审核渠道"
+    的全部意义就不存在了。
+
+    写角色的 `source` 是**发起命令的人**，不是系统来源：那些写操作要过他自己的
+    LuckPerms 节点，不能借"系统"的名义绕过。
+
+    目标 VRChat 群组取**当前**配置的 `default_vrc_group`，不是申请当时的那一份。
+    这是有意的：配置即授权，操作者按今天的配置办事。人工放行也不再重新核验证据
+    ——那是人的决定，不是程序的决定。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    people = bindings if bindings is not None else _bindings()
+    check = authorizer if authorizer is not None else _authorizer()
+    flag = str(flag or "").strip()
+    if not flag:
+        return "用法：#gjoinpass <申请标识>（推送文案里那串）"
+    record = target.get_pending(flag)
+    if record is None:
+        return "没有这条申请，或已被清理"
+    config = configs.get(record.qq_group_id)
+    if not config.admission_enabled:
+        return (f"群 {record.qq_group_id} 的准入已关闭，未执行；"
+                "如需批准请直接在 QQ 客户端操作")
+    if record.state is not PendingState.PENDING:
+        return f"这条申请已被处理（{record.state.value}）"
+
+    allowed, message = await check(bot, event, "gjoinpass",
+                                   target_qq_group_id=record.qq_group_id)
+    if not allowed:
+        return message
+
+    binding = people.get_by_qq(record.qq_user)
+    bound = binding is not None and binding.is_active
+    vrc_user_id = record.parsed.vrc_user_id or (binding.vrc_user_id if bound else None)
+    core_object = core if core is not None else _core()
+    service = role_service if role_service is not None else RoleService(core_object)
+    source = core_object.source(bot, event)
+    intent = build_intent(
+        flag=record.flag, admission_id=uuid.uuid4().hex, sub_type=record.sub_type,
+        qq_group_id=record.qq_group_id, qq_user=record.qq_user,
+        vrc_group_id=config.default_vrc_group, vrc_user_id=vrc_user_id,
+        cfg=config, snapshot=None, shortfall=())
+
+    try:
+        results = await execute(intent, bot=bot, source=source, role_service=service,
+                                store=target, config_store=configs, clock=clock)
+    except AlreadyClaimed:
+        return "这条申请已被处理过，未重试"
+    except Exception as error:
+        logger.warning(f"[Admission] {flag} 人工放行失败：{error}")
+        return f"执行出错，未重试：{error}"
+
+    # 批准这一步**明确失败**（对面拒绝了请求）等于没有任何副作用，把认领放回去
+    # 让人能重试；结果未知时保留认领，那是"可能已经动过，别重放"的信号。
+    if results and results[0].status is StepStatus.FAILED:
+        claim = (target.get_pending(record.flag).claim or {})
+        target.release_claim(record.flag, claim.get("token"))
+
+    audit_admission("auto", flag=record.flag, qq_group=record.qq_group_id,
+                    qq_user=record.qq_user, vrc_group=config.default_vrc_group,
+                    vrc_user=vrc_user_id, mode=config.enforce_mode.value,
+                    verdict="manual", detail="人工放行")
+    return _outcome_text(results)
+
+
+async def run_joinreject(bot, event, flag, *, store=None, authorizer=None) -> str:
+    """人工拒绝一条 QQ 入群申请。不碰 VRChat。"""
+    target = store if store is not None else admission_store
+    check = authorizer if authorizer is not None else _authorizer()
+    flag = str(flag or "").strip()
+    if not flag:
+        return "用法：#gjoinreject <申请标识>（推送文案里那串）"
+    record = target.get_pending(flag)
+    if record is None:
+        return "没有这条申请，或已被清理"
+    allowed, message = await check(bot, event, "gjoinreject",
+                                   target_qq_group_id=record.qq_group_id)
+    if not allowed:
+        return message
+    if record.state is not PendingState.PENDING:
+        return f"这条申请已被处理（{record.state.value}）"
+
+    token = uuid.uuid4().hex
+    if not target.claim_pending(flag, token, claimed_by="manual"):
+        return "这条申请已被处理，未重试"
+    try:
+        await bot.set_group_add_request(flag=record.flag, sub_type=record.sub_type,
+                                        approve=False)
+    except ActionFailed as error:
+        # 对面明确拒绝：请求到过对面，没有副作用，放回认领让人能重试。
+        target.release_claim(flag, token)
+        return f"拒绝失败：{error}"
+    except Exception as error:
+        # 分不清有没有生效：保留认领，禁止重放。
+        target.update_claimed(flag, token, observation="reject_outcome_unknown")
+        return f"拒绝结果未知，未重试：{error}"
+    target.update_claimed(flag, token, state=PendingState.REJECTED,
+                          disposition="manual_command")
+    audit_admission("review", flag=record.flag, qq_group=record.qq_group_id,
+                    qq_user=record.qq_user, detail="人工拒绝")
+    return f"已拒绝 QQ {record.qq_user}（群 {record.qq_group_id}）"
 
 
 async def _send(bot, target, text):

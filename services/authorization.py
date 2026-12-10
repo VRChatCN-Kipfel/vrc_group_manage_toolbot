@@ -52,6 +52,12 @@ ACTIONS = {
     "grole_read": Action("vrc.group.roles.read", "查看群角色", bound_group=True, category="admin"),
     "grole_manage": Action("vrc.group.roles.manage", "管理角色定义", bound_group=True, category="admin"),
     "grequests": Action("vrc.group.requests.read", "查询入群申请", bound_group=True, category="admin"),
+    # QQ 侧入群申请的人工放行/拒绝。与下面两个 VRChat 侧的 accept/reject 是两回事：
+    # 这里处理的是 QQ 群的加群申请，节点也不在 vrc.group.requests 名下。
+    # 不带 bound_group，因为它处理的目标是 flag 自带的 QQ 群，不是 VRChat 群组；
+    # 目标群通过 target_qq_group_id 交给 LuckPerms 作条件。
+    "gjoinpass": Action("vrc.group.qqadmission.accept", "批准 QQ 入群申请", "both"),
+    "gjoinreject": Action("vrc.group.qqadmission.reject", "拒绝 QQ 入群申请", "both"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),

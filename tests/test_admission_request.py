@@ -53,7 +53,8 @@ class FakeMatcherGroup:
 
 _audit = AuditStub()
 import nonebot                                                            # noqa: E402
-with patch.object(nonebot, "on_request", lambda **kwargs: FakeMatcherGroup()):
+with patch.object(nonebot, "on_command", lambda *a, **k: FakeMatcherGroup()), \
+        patch.object(nonebot, "on_request", lambda **kwargs: FakeMatcherGroup()):
     plugin = _pkg_ctx.load_stubbed("plugins/group_admission.py", {
         f"{_pkg_ctx.PKG}.services.audit": _audit.module(),
         "nonebot_plugin_localstore": _localstore,
