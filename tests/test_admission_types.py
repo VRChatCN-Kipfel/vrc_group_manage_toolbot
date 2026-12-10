@@ -144,6 +144,12 @@ class AdmissionConfigTests(unittest.TestCase):
         self.assertEqual(self.GroupConfig(
             qq_group_id="1", auto_roles={"add": ["grol_a"], "remove": []}
         ).auto_roles["add"], ["grol_a"])
+        # 字符集必须与执行层一致。曾经这里只查前缀和长度，`grol_abc!` 能存进配置，
+        # 运行到加角色那一步才被判格式无效——配置看着合法，每个申请都失败。
+        for bad in ("grol_abc!", "grol_a b", "grol_a/b", "grol_中文"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.GroupConfig(qq_group_id="1", auto_roles={"add": [bad], "remove": []})
 
     def test_review_channel_accepts_only_group_numbers(self):
         config = self.GroupConfig(qq_group_id="1", review_channel=["123456"])

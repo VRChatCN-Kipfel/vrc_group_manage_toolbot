@@ -238,6 +238,38 @@ class JoinPassTests(ManualCase):
         self.assertIs(self.pending().state, PendingState.PENDING)
 
 
+class JoinRecoverTests(ManualCase):
+    """卡住的申请只能靠人解锁：代码不知道 QQ 那边到底批没批。"""
+
+    async def recover(self, flag=FLAG, *, authorizer=allow):
+        return await plugin.run_joinrecover(self.bot, self.event, flag,
+                                            store=self.store, authorizer=authorizer)
+
+    async def test_stuck_request_can_be_released_by_a_human(self):
+        self.store.claim_pending(FLAG, "t1")
+        text = await self.recover()
+        self.assertIn("已解锁", text)
+        self.assertIsNone(self.pending().claim)
+        # 解锁之后两条人工命令才重新可用。
+        self.assertIn("#gjoinpass", text)
+
+    async def test_request_that_is_not_stuck_is_left_alone(self):
+        self.assertIn("没有卡住", await self.recover())
+
+    async def test_terminal_request_is_not_reopened(self):
+        self.store.claim_pending(FLAG, "t1")
+        self.store.update_claimed(FLAG, "t1", state=PendingState.APPROVED)
+        self.assertIn("已是终态", await self.recover())
+
+    async def test_authorization_is_required_to_release(self):
+        self.store.claim_pending(FLAG, "t1")
+        self.assertIn("qqadmission", await self.recover(authorizer=deny))
+        self.assertIsNotNone(self.pending().claim)
+
+    async def test_unknown_flag_is_reported(self):
+        self.assertIn("没有这条申请", await self.recover("nope"))
+
+
 class JoinRejectTests(ManualCase):
     async def test_reject_without_a_reason_still_works(self):
         text = await self.reject_it()

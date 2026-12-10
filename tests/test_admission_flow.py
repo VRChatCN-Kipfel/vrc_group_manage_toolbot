@@ -180,6 +180,28 @@ class JoinTests(FlowTestCase):
         # 窗口外的申请不因这次入群被回填。
         self.assertIs(self.store.get_pending("f1").state, PendingState.PENDING)
 
+    async def test_claimed_request_is_never_linked_by_a_join_notice(self):
+        """已认领的申请不参与关联，否则会多建一条记录并让绑定永不失效。
+
+        入群通知可以抢在 `set_group_add_request` 与 `approval_ack` 之间到达。
+        那时申请已被认领——如果它参与关联，join 会建一条 `CONFIRMED` 记录，
+        随后 ack 因为 link 不是 `UNKNOWN` 再建第二条。后建的那条成为最新，
+        离群时只失效它，先建的 `ACTIVE` 永远留存，于是「这人还在别的准入里」。
+        """
+        await self.step("request_received", payload=pending("f1", received_at=1.0))
+        self.store.claim_pending("f1", "t1")
+        await self.step("join_observed", payload={"joined_at": 2.0, "vrc_user_id": "usr_a"},
+                        now=2.0)
+        self.assertEqual(len(self.records()), 1)
+        self.assertIs(self.records()[0].link, LinkKind.UNKNOWN)
+        self.assertIs(self.store.get_pending("f1").state, PendingState.PENDING)
+
+        self.assertTrue(await self.step("approval_ack", flag="f1",
+                                        payload={"token": "t1", "vrc_group_id": "grp_g"}))
+        self.assertEqual(len(self.records()), 1)
+        self.assertIs(self.records()[0].link, LinkKind.CONFIRMED)
+        self.assertEqual(self.records()[0].linked_flag, "f1")
+
     async def test_rejoin_after_leave_creates_a_new_admission(self):
         """同一人二次进群是新的 admission，差量完全不同。"""
         await self.step("join_observed", payload={"joined_at": 2.0}, now=2.0)

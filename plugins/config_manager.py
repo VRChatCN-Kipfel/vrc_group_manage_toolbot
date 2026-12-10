@@ -107,6 +107,8 @@ async def _save(config, message="业务配置已保存；LuckPerms 授权未修�
     except ValueError as error:
         await config_cmd.finish(format_error("配置未保存", str(error)))
     await config_cmd.finish(message)
+
+
 LEGACY_ACTIONS = {"permission", "settemppermission", "cleartemppermission", "temppermissions", "blacklist"}
 
 # 类型别名 → 完整类型名的反查，供帮助展示。
@@ -162,7 +164,9 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
             "需要封禁某个用户时用负权限：/lp user <id> permission set vrc.* false\n"
             "（不再有独立的限制标记节点，详见配置指南）"
         )
-    config = group_config_store.get(str(event.group_id))
+    # 在**副本**上改。`get()` 返回的是存储里同一个对象，直接改它的话，校验失败时
+    # 非法值已经进了运行中的配置——管理员看到「配置未保存」，实际配置却变了。
+    config = group_config_store.get(str(event.group_id)).model_copy(deep=True)
 
     # ── notify：按通知类型订阅 ──
     if subcmd == "notify":

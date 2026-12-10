@@ -62,6 +62,9 @@ ACTIONS = {
     # 拆成两个节点只会让部署者多配一条规则。
     "gjoinlist": Action("vrc.group.qqadmission.read", "查看待处理的 QQ 入群申请", "both"),
     "gjoinlog": Action("vrc.group.qqadmission.read", "查看 QQ 入群申请的处置记录", "both"),
+    # 解锁卡住的申请。单独一个节点而不是复用 accept：它不批准任何东西，只把
+    # 「可能已经动过」这个判断交回给人。想只让少数人能解锁时，这个节点才有用。
+    "gjoinrecover": Action("vrc.group.qqadmission.recover", "解锁卡住的 QQ 入群申请", "both"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),

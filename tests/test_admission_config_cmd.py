@@ -7,7 +7,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pkg_ctx as _pkg_ctx
@@ -19,9 +19,20 @@ config_module = _pkg_ctx.load_stubbed("services/group_config.py",
                                       {"nonebot_plugin_localstore": _localstore})
 
 
+class Finished(Exception):
+    def __init__(self, message):
+        self.message = message
+
+
 class FakeMatcherGroup:
     def handle(self):
         return lambda func: func
+
+    async def finish(self, message=None):
+        raise Finished(message)
+
+    async def send(self, message=None):
+        pass
 
 
 def _authorization_stub():
@@ -135,6 +146,51 @@ class AdmissionCommandTests(unittest.TestCase):
         text = plugin._admission_status(config)
         for needle in ("on", "audit", "B2", "888", "grol_a", "grol_b", "自相矛盾"):
             self.assertIn(needle, text)
+
+
+class SaveFailureTests(unittest.IsolatedAsyncioTestCase):
+    """保存失败时，运行中的那份配置不能被改。
+
+    `get()` 返回的是存储里同一个对象。若在它身上直接改，校验失败时非法值已经进了
+    运行中的配置——管理员看到「配置未保存」，实际配置却变了，而且后续任何保存都会
+    被同一处校验挡住。
+    """
+
+    def setUp(self):
+        self.store = plugin.group_config_store
+        self.store._file.unlink(missing_ok=True)
+        self.store._configs = {}
+        self.bot = SimpleNamespace(self_id="12345")
+
+    async def run_command(self, text, group_id="1"):
+        async def allow(*args, **kwargs):
+            return True, ""
+
+        args = SimpleNamespace(extract_plain_text=lambda: text)
+        event = SimpleNamespace(group_id=group_id, user_id=99999)
+        with patch.object(plugin, "authorize", allow):
+            with self.assertRaises(Finished) as caught:
+                await plugin.handle_config(self.bot, event, args)
+        return caught.exception.message
+
+    async def test_rejected_combination_leaves_the_running_config_untouched(self):
+        config = self.store.get("1")
+        config.binding_mode = BindingMode.B3
+        self.store.set(config)
+        message = await self.run_command("admission enforce off")
+        self.assertIn("配置未保存", message)
+        # 关键：内存里那份没有被改成 off。
+        self.assertIs(self.store.get("1").enforce_mode, EnforceMode.STRICT)
+
+    async def test_bad_channel_is_not_kept_either(self):
+        message = await self.run_command("admission channel abc")
+        self.assertIn("配置未保存", message)
+        self.assertEqual(self.store.get("1").review_channel, [])
+
+    async def test_a_valid_command_does_persist(self):
+        await self.run_command("admission binding B3")
+        self.assertIs(self.store.get("1").binding_mode, BindingMode.B3)
+        self.assertTrue(self.store._file.exists())
 
 
 if __name__ == "__main__":

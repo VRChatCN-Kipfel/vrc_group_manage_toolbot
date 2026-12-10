@@ -8,6 +8,7 @@ import re
 from types import MappingProxyType
 from urllib.parse import quote
 
+from . import vrc_ids
 from .vrc_core import CoreRequest, OperationSpec, ProtocolError
 
 
@@ -36,7 +37,7 @@ GROUP_PERMISSIONS = frozenset({
 
 
 def _id(value, prefix):
-    return isinstance(value, str) and bool(re.fullmatch(prefix + r"[A-Za-z0-9-]{1,128}", value))
+    return vrc_ids.is_id(value, prefix)
 
 
 def role_transport(key, params):

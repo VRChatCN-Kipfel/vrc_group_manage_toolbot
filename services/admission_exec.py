@@ -169,8 +169,10 @@ async def _admit(index, step, intent, bot, store, token, clock):
                      "vrc_user_id": intent.vrc_user_id,
                      "entry_path": "auto", "disposition": "auto"},
             store=store, now=clock()):
-        return StepResult(index, step.kind, StepStatus.FAILED,
-                          "申请已变化或已被处理，准入记录未建立", None, clock()), None
+        # 批准这一步已经成功了，只是记录没建起来。所以这里是"结果未知"而不是
+        # "失败"：QQ 那边人可能已经进来了。
+        return StepResult(index, step.kind, StepStatus.OUTCOME_UNKNOWN,
+                          "批准已生效，但准入记录没建立，请核对；勿重放", None, clock()), None
     admission = store.find_admission(
         intent.qq_group_id, intent.qq_user,
         state={AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE})
@@ -210,6 +212,21 @@ async def _change_role(index, step, intent, source, role_service, clock):
                        "delivery": result.delivery_status}, clock())
 
 
+def _release_if_harmless(store, intent, results, admission, token) -> bool:
+    """只有「确定什么都没做成」才把认领放回去。
+
+    两条都成立才放：没有建立准入记录，且没有任何步骤落到「结果未知」。
+
+    结果未知意味着请求可能已经生效，那时保留认领就是在说「这条可能已经动过，
+    别重放」。这个判断不能由代码替人做——所以保留下来，交给 `#gjoinrecover`。
+    """
+    if admission is not None:
+        return False
+    if any(item.status is StepStatus.OUTCOME_UNKNOWN for item in results):
+        return False
+    return store.release_claim(intent.flag, token)
+
+
 async def execute(intent: Intent, *, bot, source, role_service, store: AdmissionStore = None,
                   config_store=None, clock=time.time) -> List[StepResult]:
     """认领 → 按序执行 → 逐步持久化。
@@ -239,24 +256,30 @@ async def execute(intent: Intent, *, bot, source, role_service, store: Admission
     results: List[StepResult] = []
     admission = None
     halt = None
-    for index, step in enumerate(intent.steps):
-        config = config_store.get(intent.qq_group_id)
-        if halt is None:
-            halt = _halt_reason(config)
-        # 角色被移出配置只影响这一步；整族停用才影响后面全部。
-        reason = halt if halt is not None else _step_gate(config, step)
-        if reason is None:
-            reason = _prerequisite(step, results)
-        if reason is not None:
-            result = StepResult(index, step.kind, StepStatus.SKIPPED, reason, None, clock())
-        elif step.kind is StepKind.QQ_ADMIT:
-            result, admission = await _admit(index, step, intent, bot, target, token, clock)
-        elif step.kind in _ROLE_OP:
-            result = await _change_role(index, step, intent, source, role_service, clock)
-        else:
-            raise ValueError("未知的步骤类型: " + str(step.kind))
-        results.append(result)
-        _persist(target, admission, result, step, intent)
-        logger.info(f"[Admission] {intent.flag} 步骤 {index} {step.kind.value} "
-                    f"→ {result.status.value}")
+    try:
+        for index, step in enumerate(intent.steps):
+            config = config_store.get(intent.qq_group_id)
+            if halt is None:
+                halt = _halt_reason(config)
+            # 角色被移出配置只影响这一步；整族停用才影响后面全部。
+            reason = halt if halt is not None else _step_gate(config, step)
+            if reason is None:
+                reason = _prerequisite(step, results)
+            if reason is not None:
+                result = StepResult(index, step.kind, StepStatus.SKIPPED, reason, None, clock())
+            elif step.kind is StepKind.QQ_ADMIT:
+                result, admission = await _admit(index, step, intent, bot, target, token, clock)
+            elif step.kind in _ROLE_OP:
+                result = await _change_role(index, step, intent, source, role_service, clock)
+            else:
+                raise ValueError("未知的步骤类型: " + str(step.kind))
+            results.append(result)
+            _persist(target, admission, result, step, intent)
+            logger.info(f"[Admission] {intent.flag} 步骤 {index} {step.kind.value} "
+                        f"→ {result.status.value}")
+    except Exception:
+        # 异常可能落在任何一步：只要没有「结果未知」，就等于什么都没做成。
+        _release_if_harmless(target, intent, results, admission, token)
+        raise
+    _release_if_harmless(target, intent, results, admission, token)
     return results

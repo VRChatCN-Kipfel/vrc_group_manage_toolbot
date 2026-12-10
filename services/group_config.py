@@ -6,7 +6,7 @@ from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from nonebot_plugin_localstore import get_data_dir
 
-from . import atomic_json
+from . import atomic_json, vrc_ids
 
 
 class BindingMode(str, Enum):
@@ -48,12 +48,11 @@ _EMPTY_ROLES = {"add": [], "remove": []}
 def _is_role_id(value) -> bool:
     """配置里的角色引用只认 ID，不认名字。
 
-    精确的字符集校验在请求那一层（`services/group_roles.py` 的 `_id`）还会再做
-    一遍，这里只挡"把角色名当成 `grol_…` 写进配置"这一种错，不重复抄那份正则
-    ——两处各写一份迟早会不一致。
+    形状与执行层共用 `vrc_ids`。曾经这里只查前缀、长度、空白，而执行层另有一套
+    字符集，于是 `grol_abc!` 能存进配置，运行到加角色那一步才被拒——配置看着合法，
+    每个申请都静默失败。
     """
-    return (isinstance(value, str) and value.startswith("grol_")
-            and 5 < len(value) <= 133 and not any(c.isspace() for c in value))
+    return vrc_ids.role_id(value)
 
 
 # 保留历史功能启用默认值，不把历史 permission 等级翻译成授权。
@@ -74,6 +73,7 @@ COMMAND_DEFAULTS = {
         "gjoinpass": True, "gjoinreject": True,
         # 只读的查看入口：默认开着，因为它不改变任何状态。
         "gjoinlist": True, "gjoinlog": True,
+        "gjoinrecover": True,
         "gdelannounce": False, "gaudit": False,
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,

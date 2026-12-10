@@ -57,6 +57,7 @@ joinpass_cmd = on_command("gjoinpass", priority=5, block=True)
 joinreject_cmd = on_command("gjoinreject", priority=5, block=True)
 joinlist_cmd = on_command("gjoinlist", priority=5, block=True)
 joinlog_cmd = on_command("gjoinlog", priority=5, block=True)
+joinrecover_cmd = on_command("gjoinrecover", priority=5, block=True)
 
 
 @group_request.handle()
@@ -97,6 +98,12 @@ async def handle_joinlist(bot: Bot, event: MessageEvent):
 async def handle_joinlog(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     await send_long_message(joinlog_cmd, await run_joinlog(
         bot, event, args.extract_plain_text().strip(), event.get_message()))
+
+
+@joinrecover_cmd.handle()
+async def handle_joinrecover(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    await joinrecover_cmd.finish(
+        await run_joinrecover(bot, event, args.extract_plain_text().strip()))
 
 
 def _bindings():
@@ -492,11 +499,8 @@ async def run_joinpass(bot, event, flag, *, store=None, config_store=None, bindi
         logger.warning(f"[Admission] {flag} 人工放行失败：{error}")
         return f"执行出错，未重试：{error}"
 
-    # 批准这一步**明确失败**（对面拒绝了请求）等于没有任何副作用，把认领放回去
-    # 让人能重试；结果未知时保留认领，那是"可能已经动过，别重放"的信号。
-    if results and results[0].status is StepStatus.FAILED:
-        claim = (target.get_pending(record.flag).claim or {})
-        target.release_claim(record.flag, claim.get("token"))
+    # 批准这一步**明确失败**（对面拒绝了请求）等于没有任何副作用，认领由
+    # `admission_exec` 自己放回去——那里才知道整条链有没有落下任何东西。
 
     audit_admission("auto", flag=record.flag, qq_group=record.qq_group_id,
                     qq_user=record.qq_user, vrc_group=config.default_vrc_group,
@@ -860,6 +864,40 @@ async def report_identity_mismatch(bot, *, qq_user, vrc_user_id, store=None,
                         vrc_user=vrc_user_id,
                         detail=f"绑定身份 {vrc_user_id} 与准入身份 {record.vrc_user_id} 不一致")
     return mismatched
+
+
+async def run_joinrecover(bot, event, flag, *, store=None, authorizer=None) -> str:
+    """把一条卡住的申请解锁，让它回到可处理状态。
+
+    只清认领，不推断结果。认领是在说「这条可能已经动过，别重放」，这个判断只有
+    人能下——调用它的人必须先去核对现实：这人到底进没进来。
+    """
+    target = store if store is not None else admission_store
+    check = authorizer if authorizer is not None else _authorizer()
+    flag = str(flag or "").strip()
+    if not flag:
+        return "用法：#gjoinrecover <申请标识>"
+    pending = target.get_pending(flag)
+    if pending is None:
+        return "没有这条申请，或已被清理"
+    allowed, denial = await check(bot, event, "gjoinrecover",
+                                  target_qq_group_id=pending.qq_group_id)
+    if not allowed:
+        return denial
+    if pending.state is not PendingState.PENDING:
+        return f"这条申请已是终态（{pending.state.value}），不需要解锁"
+    if not pending.claim:
+        return "这条申请没有卡住，直接用 #gjoinpass 或 #gjoinreject 处理"
+    if not target.release_claim(flag, pending.claim.get("token")):
+        return "解锁失败，请重试"
+    audit_admission("review", flag=flag, qq_group=pending.qq_group_id,
+                    qq_user=pending.qq_user, detail="人工解锁卡住的认领")
+    return "\n".join([
+        f"已解锁 {flag}（来自群 {pending.qq_group_id}，申请人 {pending.qq_user}）",
+        "按你核对的结果选下一步：",
+        "1. 这人已在 VRChat 群组里：用 #grole 补角色，不要重复批准。",
+        "2. 这人不在：用 #gjoinpass 重新批准，或用 #gjoinreject 拒绝。",
+    ])
 
 
 async def _send(bot, target, text):

@@ -626,8 +626,11 @@ def _link_for(store, qq_group_id, qq_user, joined_at, window):
     过的用它自己的 `approved_at` 作锚点，人工在客户端点的没有 `approved_at`，
     退回它自己的 `received_at`。超出窗口一律记 `unknown`——关联错比不关联更糟。
     """
+    # 已认领的申请不参与关联：认领意味着这条正在被处理，而处理完会自己写
+    # approval_ack。让它参与关联会造出第 2 条准入记录（见 _approval_ack 的复用）。
     candidates = [record for record in store.pending_for(qq_group_id, qq_user)
-                  if record.state is PendingState.PENDING and record.received_at <= joined_at]
+                  if record.state is PendingState.PENDING and record.claim is None
+                  and record.received_at <= joined_at]
     if not candidates:
         return LinkKind.UNKNOWN, None, None
     picked = max(candidates, key=lambda record: record.received_at)

@@ -194,6 +194,34 @@ class AdmissionFailureTests(ExecTestCase):
             await self.run_exec()
         self.assertEqual(self.bot.admitted, [])
 
+    async def test_definite_rejection_releases_the_claim(self):
+        """对面明确拒绝等于没有副作用，认领要放回去，否则这条申请就锁死了。"""
+        from nonebot.adapters.onebot.v11 import ActionFailed
+        self.bot = FakeBot(error=ActionFailed(retcode=100, data=None))
+        await self.run_exec()
+        self.assertIsNone(self.store.get_pending(FLAG).claim)
+
+    async def test_unknown_outcome_keeps_the_claim(self):
+        """结果未知：批准可能已经生效，认领留着，那是「别重放」的信号。"""
+        self.bot = FakeBot(error=RuntimeError("socket closed"))
+        await self.run_exec()
+        self.assertIsNotNone(self.store.get_pending(FLAG).claim)
+
+    async def test_config_change_before_any_step_releases_the_claim(self):
+        built = self.make_intent()
+        self.config = make_config(review_channel=["999"])
+        self.config_store.config = self.config
+        await self.run_exec(built)
+        self.assertIsNone(self.store.get_pending(FLAG).claim)
+
+    async def test_exception_after_the_admission_was_recorded_keeps_the_claim(self):
+        """批准已经成功、准入记录已经建起来，后面出错就不是「什么都没做成」。"""
+        self.roles = FakeRoleService({ROLE_A: RuntimeError("boom")})
+        with self.assertRaises(RuntimeError):
+            await self.run_exec()
+        self.assertIsNotNone(self.admission())
+        self.assertIsNotNone(self.store.get_pending(FLAG).claim)
+
     async def test_claim_twice_is_refused(self):
         self.store.claim_pending(FLAG, "someone-else")
         with self.assertRaises(exec_module.AlreadyClaimed):

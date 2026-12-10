@@ -4,6 +4,7 @@ import time
 import re
 from urllib.parse import quote
 
+from . import vrc_ids
 from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
 from .admission_types import TriggerKind
 from .authorization import authorize
@@ -72,7 +73,7 @@ SYSTEM_TRIGGERS = frozenset(item.value for item in TriggerKind)
 
 
 def _id(value, prefix):
-    return isinstance(value, str) and bool(re.fullmatch(prefix + r"[A-Za-z0-9-]+", value))
+    return vrc_ids.is_id(value, prefix)
 
 
 # 规范里 CalendarEventCategory / CalendarEventPlatform 的固定枚举。
