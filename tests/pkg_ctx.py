@@ -48,6 +48,24 @@ def load(relative: str):
     spec.loader.exec_module(module)
     return module
 
+
+def load_stubbed(relative: str, stubs: dict):
+    """加载模块，加载期间替换掉外部依赖，**加载后仍登记在 sys.modules**。
+
+    `patch.dict` 退出时会把期间新登记的点分名一并移除。若后续模块需要相对
+    导入这个文件，就会重新执行它——而那时替身已经没了，导入直接失败。所以这里
+    补一次登记，让"加载时用替身、之后复用同一份模块"成立。
+    """
+    from unittest.mock import patch
+
+    with patch.dict(sys.modules, dict(stubs)):
+        module = load(relative)
+    path = ROOT / relative
+    if path.suffix != ".py":
+        path = path.with_suffix(".py")
+    sys.modules[f"{PKG}." + ".".join(path.relative_to(ROOT).with_suffix("").parts)] = module
+    return module
+
 def spec_for(relative: str):
     """返回带正确点分名的 spec，供测试自行 module_from_spec。
 

@@ -6,6 +6,9 @@
 `GroupConfig._save()` 里的 `json.dumps(model_dump())` 会抛
 `TypeError: Object of type ... is not JSON serializable`。
 
+这些词表之所以要来，是因为它们要**跨模块比较**：`if assurance.verdict ==
+"satified"` 这种拼错不会报错，只会静默走错分支。字符串字面量做不到。
+
 本文件按需增长：每个阶段只加它真正开始用的词。写进来却没人读的枚举
 不是"预留"，是读代码的人要花时间排除的噪声。
 """
@@ -28,3 +31,68 @@ class ParseKind(str, Enum):
     MISSING = "missing"
     AMBIGUOUS = "ambiguous"
     UNPARSED = "unparsed"
+
+
+class EvidenceKind(str, Enum):
+    """一条证据回答哪个问题。三档门槛就是这三个的逐层叠加。
+
+    - `DECLARATION` "他声称自己是这个 `usr_`" —— B1 的全部要求
+    - `MEMBERSHIP`  "这个 `usr_` 确实在目标 VRChat 群组里" —— B2 加的
+    - `OWNERSHIP`   "这个 `usr_` 确实是本人在用"（Bio 验证码）—— B3 加的
+    """
+
+    DECLARATION = "declaration"
+    MEMBERSHIP = "membership"
+    OWNERSHIP = "ownership"
+
+
+class Verdict(str, Enum):
+    """这个 QQ 群认不认这份证据。
+
+    `INSUFFICIENT` 与 `UNKNOWN` **必须分开**：前者是"知道还差什么"（可以让他
+    去补），后者是"根本问不出来"（补不了，只能推人工）。合成一个会让"证据
+    不足可补"和"无人可查"混为一谈，而它们的处置方式完全不同。
+    """
+
+    SATISFIED = "satisfied"
+    INSUFFICIENT = "insufficient"
+    CONTRADICTED = "contradicted"
+    UNKNOWN = "unknown"
+
+
+class PendingState(str, Enum):
+    """一条入群申请的处置进度。**与成员状态是两张表，绝不共用。**
+
+    `EXPIRED` 不是"管理员拒绝了"，是"我们没看到处置结果"：人在客户端点了
+    拒绝不会产生任何事件，与超时在我们视角完全一样。
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+    SUPERSEDED = "superseded"
+
+
+class AdmissionState(str, Enum):
+    """一次准入的成员状态。
+
+    `AWAITING_JOIN` 必须有：只给 `ACTIVE`/`REVOKED` 都表示"已经知道在不在"，
+    而"已批准但还没看到入群事件"是第三种客观事实。缺了它，入群通知到达时
+    就没有地方可以写。
+    """
+
+    AWAITING_JOIN = "awaiting_join"
+    ACTIVE = "active"
+    REVOKED = "revoked"
+
+
+class LinkKind(str, Enum):
+    """这次入群能不能关联到某条申请。
+
+    `UNKNOWN` 不是失败：可能是老成员、bot 曾离线漏收、或 `invite` 路径。
+    但 `UNKNOWN` 的记录**不得套用任何旧准入的角色差量**——那是猜。
+    """
+
+    CONFIRMED = "confirmed"
+    UNKNOWN = "unknown"
