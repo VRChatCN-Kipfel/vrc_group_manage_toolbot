@@ -33,6 +33,10 @@ class BindingRecord(BaseModel):
     status: BindingStatus = BindingStatus.PENDING
     verify_code: Optional[str] = None
     verify_code_expires: Optional[float] = None
+    # Bio 验证通过的时刻。`#bind force` 不走这里，所以它永远为 None——
+    # `status == ACTIVE` 只说"当前可用"，不等于"本人验证过"。
+    # 所有权证据只认这个字段，不从老记录的布尔值反推。
+    verified_at: Optional[float] = None
     # 失效不删除记录，所以失效时间与原因必须留在这里，否则留在库里的
     # 只是一条"不知道为什么还在这"的脏数据。
     revoked_at: Optional[float] = None

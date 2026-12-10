@@ -171,10 +171,10 @@ def review_targets(cfg: GroupConfig, qq_group_id) -> Tuple[str, ...]:
     """这条申请推到哪。
 
     `review_channel` 为空才回退到本群；配了多个就逐项发——一条申请可能既该进
-    管理处也该留在本群。四个群可能都指向同一个管理处，按 (目标群组, 申请标识)
-    去重是推送层的事，这里不做。
+    管理处也该留在本群。重复的取值要去掉，否则同一条申请会在同一个地方出现两次。
+    四个群都指向同一个管理处时不算重复：那是四个不同的人。
     """
-    configured = tuple(str(item) for item in cfg.review_channel)
+    configured = tuple(dict.fromkeys(str(item) for item in cfg.review_channel))
     return configured or (str(qq_group_id),)
 
 

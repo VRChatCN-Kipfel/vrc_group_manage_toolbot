@@ -204,6 +204,8 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     if current is not pending or pending.is_active or time.time() > (pending.verify_code_expires or 0):
         await confirm_cmd.finish("待确认绑定已变化或过期，请重新发起绑定")
     pending.status = BindingStatus.ACTIVE
+    # 这一步才是所有权证据：Bio 里的验证码对上了。强制绑定永远不写这个字段。
+    pending.verified_at = time.time()
     pending.verify_code = None
     pending.verify_code_expires = None
     pending.bound_at = time.time()

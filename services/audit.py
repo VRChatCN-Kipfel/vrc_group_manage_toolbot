@@ -88,6 +88,33 @@ def audit_system(trigger, *, correlation_id=None, operation=None, target=None,
     log(f"AUDIT SYSTEM {detail}")
 
 
+def audit_admission(decision, *, flag=None, qq_group=None, qq_user=None,
+                    vrc_group=None, vrc_user=None, mode=None, verdict=None,
+                    missing=None, detail=None):
+    """准入的一次判断或处置。
+
+    `decision` 取 `auto`（自动放行）/ `review`（推人工）/ `blocked`（硬拦）/
+    `override`（证据不达标但按 audit 模式照做）。最后一种是**最需要留痕**的：
+    它是"明知缺口还放行"，事后必须能数出来有多少次、是谁开的这个模式。
+    """
+    logger = _logger()
+    if logger is None:
+        return
+    detail_text = " ".join([
+        f"flag={flag or '-'}",
+        f"qq_group={qq_group or '-'}",
+        f"qq_user={qq_user or '-'}",
+        f"vrc_group={vrc_group or '-'}",
+        f"vrc_user={vrc_user or '-'}",
+        f"mode={mode or '-'}",
+        f"verdict={verdict or '-'}",
+        f"missing={missing or '-'}",
+        f"detail={detail or '-'}",
+    ])
+    log = logger.info if decision == "auto" else logger.warning
+    log(f"AUDIT ADMISSION {decision} {detail_text}")
+
+
 def audit_ws_drop(reason, *, event_type=None, detail=None):
     """WS 事件被丢弃。丢弃意味着「事件到了但我们没处理」，必须能统计。"""
     logger = _logger()

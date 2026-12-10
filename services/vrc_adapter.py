@@ -509,6 +509,26 @@ async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
     return False, None, core_error(result)
 
 
+async def read_group_member(source, vrc_group_id, vrc_user_id):
+    """单人成员查询，只回答"这个 `usr_` 在不在这个群组、处于什么状态"。
+
+    `source` 可以是人的消息来源，也可以是系统来源——这条读同时服务命令与准入。
+
+    **操作键固定在适配层**：调用方只给目标，不能自己拼 operation key。准入模块
+    一旦能拼键，`_transport` 的固定分支与 `_validate` 就都不再是它的约束了。
+
+    返回 `(成员或 None, 错误码或 None)`。两个都是 `None` 时含义是"不在此群组"
+    （规范用 HTTP200 + 字面 null 表达这件事），**不是**查询失败。
+    """
+    core = get_vrc_core()
+    result = await core.execute(CoreRequest(
+        source, "gmembers__get_group_member", vrc_group_id,
+        {"group_id": vrc_group_id, "user_id": vrc_user_id}))
+    if result.status != "succeeded" or result.delivery_status != "allowed":
+        return None, result.safe_error_code or result.status
+    return result.data, None
+
+
 def _log_rejected(action, operation_name, target, code, reason, source=None):
     """记录一次「根本没发出去」的拒绝。
 

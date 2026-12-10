@@ -274,6 +274,15 @@ class RoleService:
     async def list(self, source, group):
         return await self._read(source, "list", group)
 
+    async def list_with_provenance(self, source, group):
+        """角色表 + 产生它的那个会话代号。
+
+        快照必须记下"是哪一代会话读出来的"：只有这个代号能让后来的读回判断
+        "我看到的和当初决定时看到的是不是同一批数据"。
+        """
+        result = await self._read_result(source, "list", group)
+        return list(result.data), result.session_generation
+
     async def show(self, source, group, reference):
         return select_role(await self.list(source, group), reference)
 
