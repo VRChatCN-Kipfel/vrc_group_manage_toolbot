@@ -44,6 +44,7 @@ from ..services.admission_types import (
 from ..services.audit import audit_admission
 from ..services.group_config import EnforceMode, group_config_store
 from ..services.group_roles import RoleError, RoleService
+from ..services.message_utils import extract_at_qq, send_long_message
 
 # `..services.vrc_adapter` 与 `..services.user_binding` **刻意不做顶层导入**：
 # 前者在导入期就要一个真实的 OBLP 与 VRC 客户端工厂，后者导入即注册清理任务。
@@ -54,6 +55,8 @@ group_increase = on_notice(priority=5, block=False)
 group_decrease = on_notice(priority=5, block=False)
 joinpass_cmd = on_command("gjoinpass", priority=5, block=True)
 joinreject_cmd = on_command("gjoinreject", priority=5, block=True)
+joinlist_cmd = on_command("gjoinlist", priority=5, block=True)
+joinlog_cmd = on_command("gjoinlog", priority=5, block=True)
 
 
 @group_request.handle()
@@ -83,6 +86,17 @@ async def handle_joinpass(bot: Bot, event: MessageEvent, args: Message = Command
 @joinreject_cmd.handle()
 async def handle_joinreject(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     await joinreject_cmd.finish(await run_joinreject(bot, event, args.extract_plain_text().strip()))
+
+
+@joinlist_cmd.handle()
+async def handle_joinlist(bot: Bot, event: MessageEvent):
+    await send_long_message(joinlist_cmd, await run_joinlist(bot, event))
+
+
+@joinlog_cmd.handle()
+async def handle_joinlog(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    await send_long_message(joinlog_cmd, await run_joinlog(
+        bot, event, args.extract_plain_text().strip(), event.get_message()))
 
 
 def _bindings():
@@ -265,6 +279,8 @@ def _review_text(config, record, *, note, assurance=None):
     # 就是该由他处理的人；能不能执行由 OBLP 决定，不由 QQ 的管理员额度决定。
     lines.append(f"批准：#gjoinpass {record.flag}")
     lines.append(f"拒绝：#gjoinreject {record.flag} [理由]")
+    # 推送会滚走。告诉人还有列表入口，否则"现在还有几条卡着"只能靠翻聊天记录。
+    lines.append("查看待处理：#gjoinlist　查看详情：#gjoinlog " + record.flag)
     return "\n".join(lines)
 
 
@@ -646,6 +662,155 @@ async def admission_sweep(*, store=None, config_store=None, bot=None,
         audit_admission("review", flag=flag, qq_group=record.qq_group_id,
                         qq_user=record.qq_user, detail="申请没有结论，已过期")
     return flipped
+
+
+# 列表最多显示这么多条：再多就没人看了，QQ 消息也有长度上限。
+_LIST_LIMIT = 20
+
+
+def _scope_groups(event, configs):
+    """这次查询覆盖哪些 QQ 群：本群，加上把本群配成 `review_channel` 的群。
+
+    审核渠道常常不是来源群。渠道里的人要能看见「我该处理哪些群的申请」，
+    只能反查配置。
+    """
+    group_id = getattr(event, "group_id", None)
+    if group_id is None:
+        return []
+    groups = [str(group_id)]
+    for extra in configs.get_by_review_channel(str(group_id)):
+        if extra not in groups:
+            groups.append(extra)
+    return groups
+
+
+def _pending_line(record):
+    declared = record.parsed.vrc_user_id or f"未解析（{record.parsed.kind.value}）"
+    return (f"{record.flag}｜群 {record.qq_group_id}｜QQ {record.qq_user}"
+            f"｜{declared}｜{_stamp(record.received_at)}")
+
+
+def _admission_lines(record):
+    lines = [f"准入记录：{record.admission_id}",
+             f"状态：{record.state.value}｜关联强度：{record.link.value}"
+             f"｜关联申请：{record.linked_flag or '无'}",
+             f"VRChat：{record.vrc_user_id or '未知'} / {record.vrc_group_id or '未知'}"
+             f"｜进入方式：{record.entry_path}"]
+    if record.joined_at:
+        lines.append(f"入群时刻：{_stamp(record.joined_at)}")
+    if record.revoked_at:
+        lines.append(f"失效时刻：{_stamp(record.revoked_at)}"
+                     f"｜原因：{record.end_reason or '未记录'}")
+    granted = "、".join(f"{item.get('op')} {item.get('role_id')}"
+                        for item in record.granted_roles) or "无"
+    lines.append(f"实际执行过的角色变更：{granted}")
+    lines.append(f"宣告需要的角色：{'、'.join(record.needed_roles) or '无'}")
+    if record.steps:
+        lines.append("步骤：")
+        for step in record.steps:
+            reason = step.get("reason")
+            lines.append(f"  {step.get('seq')}. {step.get('action')}"
+                         f" → {step.get('status')}" + (f"（{reason}）" if reason else ""))
+    return lines
+
+
+def _flag_lines(target, flag):
+    pending = target.get_pending(flag)
+    if pending is None:
+        return ["没有这条申请，或已被清理"]
+    lines = [f"申请 {pending.flag}",
+             f"来自群 {pending.qq_group_id}，申请人 {pending.qq_user}",
+             f"收到时间：{_stamp(pending.received_at)}",
+             f"原始回答：{pending.comment_raw.strip()[:200] or '（空）'}",
+             f"解析结果：{pending.parsed.kind.value}"
+             f"（{pending.parsed.vrc_user_id or '无标识'}"
+             f"，来源 {pending.parsed.source_kind or '无'}）",
+             f"状态：{pending.state.value}｜处置：{pending.disposition or '未记录'}",
+             f"推送去向：{'、'.join(pending.review_channel) or '回退本群'}"]
+    if pending.observation:
+        lines.append(f"备注：{pending.observation}")
+    if pending.rejected_reason:
+        lines.append(f"拒绝理由：{pending.rejected_reason}")
+    record = target.admission_for_flag(flag)
+    lines.extend(_admission_lines(record) if record is not None
+                 else ["准入记录：无（还没建立，或关联强度不足）"])
+    return lines
+
+
+def _person_lines(target, configs, event, qq_user):
+    groups = _scope_groups(event, configs)
+    if not groups:
+        return ["请在群里执行这条命令"]
+    scope = "、".join(groups)
+    records = target.admissions_matching(qq_user=qq_user, qq_group_ids=groups)
+    mine = [item for item in target.pending_matching(qq_group_ids=groups,
+                                                     states={PendingState.PENDING})
+            if item.qq_user == qq_user]
+    if not records and not mine:
+        return [f"QQ {qq_user} 在这些群里没有准入记录（范围：{scope}）"]
+    lines = [f"QQ {qq_user} 的记录（范围：{scope}）"]
+    if mine:
+        lines.append("待处理的申请：")
+        lines.extend(_pending_line(item) for item in mine)
+    if records:
+        lines.append("准入记录：")
+        for record in records:
+            lines.append(f"群 {record.qq_group_id}｜{record.admission_id}"
+                         f"｜{record.state.value}｜{_stamp(record.created_at)}")
+    lines.append("明细：#gjoinlog <申请标识>")
+    return lines
+
+
+async def run_joinlist(bot, event, *, store=None, config_store=None, authorizer=None):
+    """列出待处理的入群申请。
+
+    推送滚走以后，这条命令是唯一能回答「现在还有几条卡着」的地方。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    check = authorizer if authorizer is not None else _authorizer()
+    allowed, denial = await check(bot, event, "gjoinlist")
+    if not allowed:
+        return denial
+    groups = _scope_groups(event, configs)
+    if not groups:
+        return "请在群里执行这条命令"
+    pending = target.pending_matching(qq_group_ids=groups, states={PendingState.PENDING})
+    if not pending:
+        return f"没有待处理的入群申请（范围：{'、'.join(groups)}）"
+    lines = [f"待处理的入群申请共 {len(pending)} 条，最久的排在最前"]
+    lines.extend(_pending_line(record) for record in pending[:_LIST_LIMIT])
+    if len(pending) > _LIST_LIMIT:
+        lines.append(f"只显示最早的 {_LIST_LIMIT} 条")
+    lines.append("查看详情：#gjoinlog <申请标识>")
+    return "\n".join(lines)
+
+
+async def run_joinlog(bot, event, text, message=None, *, store=None, config_store=None,
+                      authorizer=None):
+    """查一条申请，或者查一个人的准入记录。
+
+    两种查法的授权依据不同：
+
+    - 按申请标识查：标识本身就是凭据。设计里「分发即授权」——谁能拿到这串，
+      谁就能处理。`#gjoinpass` 用的是同一条规矩。
+    - 按 QQ 号查：QQ 号可以枚举，所以必须按范围限制。只查本群，以及把本群配成
+      `review_channel` 的那些群。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    check = authorizer if authorizer is not None else _authorizer()
+    allowed, denial = await check(bot, event, "gjoinlog")
+    if not allowed:
+        return denial
+    token = str(text or "").strip()
+    at_qq = extract_at_qq(message) if message is not None else None
+    who = at_qq or (token if token.isdecimal() else None)
+    if who:
+        return "\n".join(_person_lines(target, configs, event, who))
+    if not token:
+        return "用法：#gjoinlog <申请标识>，或 #gjoinlog @某人"
+    return "\n".join(_flag_lines(target, token))
 
 
 def _mismatch_text(record, confirmed_vrc_user_id):

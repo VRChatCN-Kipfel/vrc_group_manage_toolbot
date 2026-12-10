@@ -54,6 +54,8 @@ COMMAND_ACTIONS = {
     "greject": "greject",
     "gjoinpass": "gjoinpass",
     "gjoinreject": "gjoinreject",
+    "gjoinlist": "gjoinlist",
+    "gjoinlog": "gjoinlog",
     "gannounce": "gannounce",
     "gaudit": "gaudit",
     "gposts": "gposts",

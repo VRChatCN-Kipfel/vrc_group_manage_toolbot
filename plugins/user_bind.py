@@ -12,7 +12,9 @@ from ..utils import get_vrc_client, check_vrc_auth
 from ..services.vrc_adapter import call_vrc
 from ..services.authorization import authorize
 from ..services.user_binding import user_binding_store, BindingRecord, BindingStatus
-from ..services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
+from ..services.message_utils import (
+    ProtectedMatcher, extract_at_qq, format_error, format_success, send_long_message,
+)
 from ..services.global_config import global_config
 
 
@@ -21,15 +23,6 @@ def generate_verify_code(length: int = 6) -> str:
         secrets.choice(string.ascii_uppercase + string.digits)
         for _ in range(length)
     )
-
-
-def extract_at_qq(msg: Message) -> Optional[str]:
-    for seg in msg:
-        if seg.type == "at":
-            qq = seg.data.get("qq", "")
-            if qq and qq != "all":
-                return str(qq)
-    return None
 
 
 async def _report_identity_mismatch(bot, qq_id, vrc_user_id):

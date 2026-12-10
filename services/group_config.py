@@ -72,6 +72,8 @@ COMMAND_DEFAULTS = {
         # QQ 侧入群申请的人工放行/拒绝：只在准入开启的群里才有意义，
         # 所以默认开即可——是否真的会被用到由 admission_enabled 决定。
         "gjoinpass": True, "gjoinreject": True,
+        # 只读的查看入口：默认开着，因为它不改变任何状态。
+        "gjoinlist": True, "gjoinlog": True,
         "gdelannounce": False, "gaudit": False,
         "ians": False,
         "gposts": True, "gpost": False, "gpost_edit": False, "gpost_del": False,
@@ -213,6 +215,14 @@ class GroupConfigStore:
 
     def get_by_vrc_group(self, vrc_group_id: str) -> list[str]:
         return [key for key, config in self._configs.items() if config.default_vrc_group == vrc_group_id]
+
+    def get_by_review_channel(self, qq_group_id: str) -> list[str]:
+        """哪些群把 `qq_group_id` 配成了审核渠道。
+
+        审核渠道常常不是来源群。一个渠道要知道自己该处理哪些群的申请，只能反查。
+        """
+        target = str(qq_group_id)
+        return [key for key, config in self._configs.items() if target in config.review_channel]
 
 
 group_config_store = GroupConfigStore()

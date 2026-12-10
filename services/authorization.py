@@ -58,6 +58,10 @@ ACTIONS = {
     # 目标群通过 target_qq_group_id 交给 LuckPerms 作条件。
     "gjoinpass": Action("vrc.group.qqadmission.accept", "批准 QQ 入群申请", "both"),
     "gjoinreject": Action("vrc.group.qqadmission.reject", "拒绝 QQ 入群申请", "both"),
+    # 查看类。两个动作共用 1 个节点：它们回答的是同一个问题「这条申请怎么了」，
+    # 拆成两个节点只会让部署者多配一条规则。
+    "gjoinlist": Action("vrc.group.qqadmission.read", "查看待处理的 QQ 入群申请", "both"),
+    "gjoinlog": Action("vrc.group.qqadmission.read", "查看 QQ 入群申请的处置记录", "both"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),

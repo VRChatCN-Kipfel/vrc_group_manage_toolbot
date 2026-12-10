@@ -397,6 +397,40 @@ class AdmissionStore:
             return None
         return max(matches, key=lambda record: (record.created_at, record.admission_id))
 
+    def pending_matching(self, *, qq_group_ids=None, states=None) -> List[PendingRequest]:
+        """按群和状态筛选申请，按收到时间从旧到新。
+
+        从旧到新是有意的：最久没人处理的那条排最前面。
+        """
+        groups = None if qq_group_ids is None else {str(item) for item in qq_group_ids}
+        wanted = None if states is None else set(states)
+        matches = [record for record in self._pending.values()
+                   if (groups is None or record.qq_group_id in groups)
+                   and (wanted is None or record.state in wanted)]
+        return sorted(matches, key=lambda record: record.received_at)
+
+    def admissions_matching(self, *, qq_user=None, qq_group_ids=None,
+                            states=None) -> List[AdmissionRecord]:
+        groups = None if qq_group_ids is None else {str(item) for item in qq_group_ids}
+        wanted = None if states is None else set(states)
+        matches = [record for record in self._admissions.values()
+                   if (qq_user is None or record.qq_user == str(qq_user))
+                   and (groups is None or record.qq_group_id in groups)
+                   and (wanted is None or record.state in wanted)]
+        return sorted(matches, key=lambda record: record.created_at)
+
+    def admission_for_flag(self, flag: str) -> Optional[AdmissionRecord]:
+        """这条申请对应的准入记录。
+
+        只按 `linked_flag` 找，不按「最新的那条」猜：关联强度低时 `linked_flag`
+        本来就是 None，那时就没有可对应的记录。
+        """
+        matches = [record for record in self._admissions.values()
+                   if record.linked_flag == str(flag)]
+        if not matches:
+            return None
+        return max(matches, key=lambda record: record.created_at)
+
     def open_admissions(self, qq_user: str, *, states=None) -> List[AdmissionRecord]:
         """这个人仍然挂着的准入记录。
 
@@ -405,9 +439,7 @@ class AdmissionStore:
         """
         wanted = ({AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE}
                   if states is None else set(states))
-        matches = [record for record in self._admissions.values()
-                   if record.qq_user == str(qq_user) and record.state in wanted]
-        return sorted(matches, key=lambda record: record.created_at)
+        return self.admissions_matching(qq_user=qq_user, states=wanted)
 
     def active_admissions(self, qq_user: str) -> List[AdmissionRecord]:
         """这个人在**任意**群里仍然有效的那几条。

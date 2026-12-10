@@ -47,6 +47,20 @@ def format_query_result(title: str, content: str) -> str:
     return f"【{title}】\n{'─' * 20}\n{content}\n{'─' * 20}"
 
 
+def extract_at_qq(message) -> str | None:
+    """取消息里第 1 个被 @ 的 QQ 号；没有就返回 None。
+
+    `@全体成员` 不算目标，返回 None。这是消息段层面的通用处理，放在这里而不是
+    各插件各写一份。
+    """
+    for segment in message or ():
+        if getattr(segment, "type", None) == "at":
+            qq = segment.data.get("qq", "")
+            if qq and qq != "all":
+                return str(qq)
+    return None
+
+
 class DeliveryLifecycle:
     """Bound final authorization AND send work; stop rejects and gathers all tasks."""
     def __init__(self, max_pending=128, timeout=10):
