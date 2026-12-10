@@ -169,7 +169,8 @@ async def handle_group_increase(bot: Bot, event: NoticeEvent):
 
         from ..services.user_binding import user_binding_store
         binding = user_binding_store.get_by_qq(user_id)
-        vrc_name = binding.vrc_display_name if binding else "未绑定"
+        # 失效绑定不能当身份用：欢迎语里报一个已经解除的名字，比报"未绑定"更容易误导。
+        vrc_name = binding.vrc_display_name if binding and binding.is_active else "未绑定"
 
         final_msg = welcome_msg.replace("{at}", f"[CQ:at,qq={user_id}]")
         final_msg = final_msg.replace("{name}", nickname)

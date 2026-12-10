@@ -120,8 +120,10 @@ def _role_item(item, seen):
         raise ProtocolError()
     role = {"id": item["id"], "name": item["name"],
             **({"groupId": item["groupId"]} if "groupId" in item else {})}
-    # 删除前的保护性判断要用到这两个只读属性，必须保留。
-    for flag in ("isManagementRole", "defaultRole"):
+    # 这三个只读属性各自有用处：前两个供删除前的保护性判断，
+    # isAddedOnJoin 是"新成员进来时应该拿到哪些角色"的唯一依据——角色表
+    # 随时会被管理员改，事后再推等于用现在的表解释过去发生过的事。
+    for flag in ("isManagementRole", "defaultRole", "isAddedOnJoin"):
         if isinstance(item.get(flag), bool):
             role[flag] = item[flag]
     return role
@@ -137,10 +139,20 @@ def _parse(kind, response):
     if kind in {"add", "remove"}:
         return _role_ids(data)
     if kind == "member":
+        # 规范里目标不是群成员时返回 HTTP 200 + 字面 null。那是"查无此人"
+        # 这个**事实**，不是协议违约。当成异常抛出，调用方就只能报"协议错误"，
+        # 而真实原因是"他不在群里"——这两件事的处理方式完全不同。
+        if data is None:
+            return None
         if not isinstance(data, dict) or not _id(data.get("groupId"), "grp_") or not _id(data.get("userId"), "usr_"):
             raise ProtocolError()
         _role_ids(data.get("roleIds"))
-        return {key: data[key] for key in ("groupId", "userId", "roleIds")}
+        member = {key: data[key] for key in ("groupId", "userId", "roleIds")}
+        # 成员/封禁/邀请/申请共用同一个模型，状态决定这条记录属于哪份名单。
+        # 丢掉它，"这个人被本群封禁过"这个事实就消失了，后面无从判断。
+        if isinstance(data.get("membershipStatus"), str):
+            member["membershipStatus"] = data["membershipStatus"]
+        return member
     if kind == "create":
         # 创建返回单个 GroupRole，不是列表。
         return _role_item(data, set())
@@ -188,6 +200,22 @@ def select_role(roles, reference):
     return matches[0]
 
 
+def resolve_role_by_id(roles, role_id):
+    """严格按 ID 解析，绝不回退到名称。
+
+    交互命令用 `select_role` 是对的——人敲的是名字，回退让他少打几次。但
+    **自动路径必须走这里**：`select_role` 的名字回退允许把另一个角色改名成
+    字面上的 `"grol_xxx"` 来冒充。配置里写的是一个 ID，落笔的却可能是另一个
+    角色的实际 ID，配置与实际操作就此错位。查不到就报配置失效，不许猜。
+    """
+    if not _id(role_id, "grol_"):
+        raise RoleError("角色ID格式无效")
+    matches = [role for role in roles if role["id"] == role_id]
+    if not matches:
+        raise RoleError("角色ID未找到，配置可能已失效：" + role_id)
+    return matches[0]
+
+
 @dataclass(frozen=True, repr=False)
 class RolePlan:
     request: object
@@ -222,7 +250,8 @@ class RoleService:
         if (type(generation) is not int or (expected_generation is not None and generation != expected_generation)
                 or snapshot.generation != generation or snapshot.state != "authenticated"):
             raise RoleError("读取期间会话已换代，请重新预览")
-        if kind == "member" and (result.data["groupId"] != group or result.data["userId"] != params["user_id"]):
+        if kind == "member" and result.data is not None and (
+                result.data["groupId"] != group or result.data["userId"] != params["user_id"]):
             raise RoleError("成员响应目标不一致")
         if kind == "list" and any(role.get("groupId", group) != group for role in result.data):
             raise RoleError("角色响应目标不一致")
@@ -240,14 +269,16 @@ class RoleService:
     async def show(self, source, group, reference):
         return select_role(await self.list(source, group), reference)
 
-    async def prepare(self, source, group, user, reference, kind):
+    async def prepare(self, source, group, user, reference, kind, *, strict_id=False):
         if kind not in {"add", "remove"} or not _id(user, "usr_"):
             raise RoleError("角色操作参数无效")
         listing = await self._read_result(source, "list", group)
         generation = listing.session_generation
-        role = select_role(listing.data, reference)
+        role = (resolve_role_by_id if strict_id else select_role)(listing.data, reference)
         member = await self._read(source, "member", group,
                                   expected_generation=generation, user_id=user)
+        if member is None:
+            raise RoleError("该用户不是群成员，无法分配角色")
         before = frozenset(member["roleIds"])
         after = before | {role["id"]} if kind == "add" else before - {role["id"]}
         if after == before:
@@ -266,6 +297,8 @@ class RoleService:
         p = plan.request.params
         current = await self._read(source, "member", plan.request.canonical_target,
             expected_generation=plan.request.expected_generation, user_id=p["user_id"])
+        if current is None:
+            raise RoleError("该用户已不是群成员，未提交变更")
         if frozenset(current["roleIds"]) != plan.before:
             raise RoleError("确认期间角色已变化，请重新预览；未提交变更")
         # New trusted event context, same bound operation/target/params/deadline.
@@ -277,6 +310,8 @@ class RoleService:
                         expected_generation=plan.request.expected_generation, user_id=p["user_id"])
                 except RoleError:
                     return result, "结果未知且读回未完成；请核对且勿重放，未回滚"
+                if observed is None:
+                    return result, "执行结果未知，且读回显示该用户已不在群组；请核对且勿重放，未回滚"
                 state = "读回符合目标" if frozenset(observed["roleIds"]) == plan.after else "读回不符合目标"
                 return result, f"执行结果仍未知，{state}；读回不能证明本请求执行，勿重放，未回滚"
             return result, "结果未知，请核对且勿重放" if result.execution_evidence == "unknown" else "变更未确认完成"
@@ -286,6 +321,9 @@ class RoleService:
                         expected_generation=plan.request.expected_generation, user_id=p["user_id"])
         except RoleError:
             return result, "单角色请求已确认，读回未完成；无法确认最终角色，请核对"
+        # 写入之后他可能已经离群——那是"读回没有角色可读"，不是角色不一致。
+        if observed is None:
+            return result, "请求已确认，但读回显示该用户已不在群组；未回滚，请核对"
         if frozenset(result.data) != plan.after or frozenset(observed["roleIds"]) != plan.after:
             return result, "请求已确认，但角色读回与预览不一致；可能有外部并发，未回滚"
         return result, "单角色变更已确认并读回；外部并发仍可能随后改变角色"
@@ -349,6 +387,8 @@ class RoleDefinitionService:
             raise RoleError("该角色是管理角色，删除可能导致 bot 自身失权，已拒绝")
         if detail.get("defaultRole"):
             raise RoleError("该角色是默认角色，不能删除")
+        if detail.get("isAddedOnJoin"):
+            raise RoleError("该角色是入组自动授予角色，删除会让之后进来的成员少拿一个角色，已拒绝")
         params = {"group_id": group, "role_id": role["id"], "name": role["name"]}
         request = CoreRequest(source, _KEYS["delete"], group, MappingProxyType(params),
             deadline=self.core.clock() + min(30, self.core.limits.max_deadline))

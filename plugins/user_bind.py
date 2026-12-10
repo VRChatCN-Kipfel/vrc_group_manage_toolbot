@@ -11,7 +11,7 @@ from nonebot.typing import T_State
 from ..utils import get_vrc_client, check_vrc_auth
 from ..services.vrc_adapter import call_vrc
 from ..services.authorization import authorize
-from ..services.user_binding import user_binding_store, BindingRecord
+from ..services.user_binding import user_binding_store, BindingRecord, BindingStatus
 from ..services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
 from ..services.global_config import global_config
 
@@ -77,7 +77,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
             vrc_user_id=user.id,
             vrc_display_name=user.displayName,
             bound_at=time.time(),
-            confirmed=True,
+            status=BindingStatus.ACTIVE,
         )
         user_binding_store.set(binding)
         await bind_cmd.finish(format_success(
@@ -99,7 +99,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         ))
 
     existing = user_binding_store.get_by_qq(str(event.user_id))
-    if existing and existing.confirmed:
+    if existing and existing.is_active:
         await bind_cmd.finish(format_error(
             f"你已经绑定了 {existing.vrc_display_name} ({existing.vrc_user_id})",
             "如需更换绑定，请先 /unbind",
@@ -127,7 +127,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         vrc_user_id=user.id,
         vrc_display_name=user.displayName,
         bound_at=time.time(),
-        confirmed=False,
+        status=BindingStatus.PENDING,
         verify_code=code,
         verify_code_expires=time.time() + global_config.verify_code_ttl,
     )
@@ -164,7 +164,7 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
             "请先使用 /bind <你的VRChat用户ID>",
         ))
 
-    if pending.confirmed:
+    if pending.is_active:
         await confirm_cmd.finish(format_success(
             f"你已绑定: {pending.vrc_display_name} ({pending.vrc_user_id})"
         ))
@@ -201,9 +201,9 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     if not allowed:
         await confirm_cmd.finish(error_msg)
     current = user_binding_store.get_by_qq(qq_id)
-    if current is not pending or pending.confirmed or time.time() > (pending.verify_code_expires or 0):
+    if current is not pending or pending.is_active or time.time() > (pending.verify_code_expires or 0):
         await confirm_cmd.finish("待确认绑定已变化或过期，请重新发起绑定")
-    pending.confirmed = True
+    pending.status = BindingStatus.ACTIVE
     pending.verify_code = None
     pending.verify_code_expires = None
     pending.bound_at = time.time()
@@ -285,7 +285,11 @@ async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
             await bindinfo_cmd.finish("该用户尚未绑定 VRChat 账号")
 
     source = "你" if target_qq == str(event.user_id) else f"QQ {target_qq}"
-    status = "✅ 已确认" if binding.confirmed else "⏳ 待验证"
+    status = {
+        BindingStatus.ACTIVE: "✅ 已确认",
+        BindingStatus.PENDING: "⏳ 待验证",
+        BindingStatus.REVOKED: "⛔ 已失效",
+    }[binding.status]
 
     msg = f"🔗 绑定信息\n"
     msg += "=" * 20 + "\n"
@@ -293,6 +297,9 @@ async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
     msg += f"VRChat: {binding.vrc_display_name}\n"
     msg += f"ID: {binding.vrc_user_id}\n"
     msg += f"状态: {status}\n"
+    # 失效原因必须能看见：记录不删除，那"为什么失效"就得跟着记录一起可查。
+    if binding.status == BindingStatus.REVOKED and binding.revoked_reason:
+        msg += f"失效原因: {binding.revoked_reason}\n"
 
     await bindinfo_cmd.finish(msg)
 

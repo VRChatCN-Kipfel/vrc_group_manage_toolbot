@@ -60,7 +60,7 @@ class AuthorizationTests(unittest.TestCase):
         self.config = SimpleNamespace(default_vrc_group="grp_test", admin_ops_enabled=True,
                                       allow_user_bind=True, is_command_enabled=lambda key: True)
         self.auth._group_config = lambda group_id: self.config
-        self.auth._binding = lambda user_id: SimpleNamespace(confirmed=True)
+        self.auth._binding = lambda user_id: SimpleNamespace(vrc_user_id="usr_test", is_active=True)
         self.bot = SimpleNamespace(config=SimpleNamespace(superusers=set()))
 
     @staticmethod

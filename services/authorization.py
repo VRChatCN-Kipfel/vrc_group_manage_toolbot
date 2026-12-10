@@ -105,6 +105,20 @@ def _binding(user_id):
     return user_binding_store.get_by_qq(str(user_id))
 
 
+def _binding_state(binding):
+    """绑定此刻对授权有用的事实：绑的是谁、还有没有效。
+
+    状态语义由 `user_binding` 负责（`is_active` 只认 `ACTIVE`），这里只做
+    取值，不在这里解释"什么算可用"——否则两处判断迟早会不一致。
+
+    快照只需要这两项。授权前后比对的是**决策依据**有没有变，不是整条记录：
+    记录里改个显示名不该让正在进行的操作作废，而"有效 → 失效"必须作废。
+    """
+    if binding is None:
+        return (None, False)
+    return (binding.vrc_user_id, binding.is_active)
+
+
 # 仅在本次检查期间绑定已解析目标；子任务继承上下文，检查结束即恢复。
 _target_context = ContextVar("vrc_authorization_target", default=None)
 
@@ -126,7 +140,7 @@ class VRCContextProvider:
 
     async def __call__(self, bot, event, current_ctx):
         binding = _binding(event.user_id)
-        result = {"vrc_account_bound": "true" if binding and binding.confirmed else "false"}
+        result = {"vrc_account_bound": "true" if binding is not None and binding.is_active else "false"}
         selected = _target_context.get()
         if selected is not None:
             checked_bot, checked_event, target, target_qq = selected
@@ -215,7 +229,7 @@ async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[
             return False, "❌ 目标 QQ 群号格式无效"
         token = _target_context.set((bot, event, target, target_qq_group_id))
         binding = _binding(event.user_id)
-        binding_snapshot = (getattr(binding, "vrc_user_id", None), bool(binding and binding.confirmed))
+        binding_snapshot = _binding_state(binding)
         if group:
             config = _group_config(event.group_id)
             key = action.enabled_key or action_name
@@ -233,7 +247,7 @@ async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[
         if not allowed.allowed:
             return False, f"❌ 缺少权限节点：{action.node}"
         current_binding = _binding(event.user_id)
-        if (getattr(current_binding, "vrc_user_id", None), bool(current_binding and current_binding.confirmed)) != binding_snapshot:
+        if _binding_state(current_binding) != binding_snapshot:
             return False, "❌ 检查期间账号绑定已变化，请重新操作"
         if group:
             current = _group_config(event.group_id)

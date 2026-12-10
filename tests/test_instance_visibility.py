@@ -177,6 +177,34 @@ class AdapterContractTests(unittest.TestCase):
             self.adapter._parse("get_instance", models.Instance,
                                 httpx.Response(404, content=b"null"))
 
+    def test_single_member_read_path_and_null(self):
+        """单人成员查询：路径在成员端点下，200+null 表示“不是群成员”。
+
+        这条与角色服务里的成员读取是两条独立路径，刻意不复用：那条服务于
+        “给这个成员增删角色”，这条只回答“这个人在不在群、处于什么状态”。
+        """
+        self.assertEqual(self._transport("get_group_member",
+                                         {"group_id": "grp_a", "user_id": "usr_b"})[0],
+                         "/groups/grp_a/members/usr_b")
+        self.assertTrue(self.adapter._validate("get_group_member",
+                                               {"group_id": "grp_a", "user_id": "usr_b"}))
+        # user_id 必填：缺了就不是一次可判定的查询，不能默认查谁。
+        self.assertFalse(self.adapter._validate("get_group_member", {"group_id": "grp_a"}))
+        self.assertIsNone(self.adapter._parse("get_group_member", models.GroupMember,
+                                              httpx.Response(200, content=b"null")))
+        parsed = self.adapter._parse("get_group_member", models.GroupMember,
+                                     httpx.Response(200, json={
+                                         "id": "gmem_1", "groupId": "grp_a",
+                                         "userId": "usr_b", "membershipStatus": "banned"}))
+        self.assertEqual(parsed.userId, "usr_b")
+        self.assertEqual(parsed.membershipStatus, "banned")
+
+    def test_single_member_read_is_registered_for_its_action(self):
+        # 少一条注册要到真正调用时才炸，那时上层已经堆了别的代码；这里直接对注册表断言。
+        self.assertIn("get_group_member", self.adapter.READS)
+        self.assertIn("gmembers", self.adapter.READS["get_group_member"][0])
+        self.assertIn("get_group_member", self.adapter.PARAMS)
+
 
 class InstanceAnnouncementContractTests(unittest.TestCase):
     """房内公告：调用者必须在房内，403 有两种成因。"""

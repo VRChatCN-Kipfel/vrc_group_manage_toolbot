@@ -20,6 +20,11 @@ READS = {
     "get_group": ({"instances", "bindgroup_manage"}, Group, True),
     "get_group_instances": ({"instances"}, [Instance], True),
     "get_group_members": ({"gmembers"}, [GroupMember], True),
+    # 单人成员查询。与 group_roles.py 的成员读取是两条独立路径：那条服务于
+    # "给这个成员增删角色"（读 before/after 角色集合），这条只回答"这个人在
+    # 不在群里、处于什么状态"。刻意不复用，因为两者对 HTTP200+null 的解释
+    # 必须一致、但各自的上层处理完全不同。
+    "get_group_member": ({"gmembers"}, GroupMember, True),
     "get_group_bans": ({"gbans"}, [GroupMember], True),
     "get_group_invites": ({"ginvites"}, [GroupMember], True),
     "search_group_members": ({"gsearch"}, [GroupMember], True),
@@ -82,6 +87,7 @@ def _transport(name, p):
     if name == "get_group": return group, {}
     if name == "get_group_instances": return group + "/instances", {}
     if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
+    if name == "get_group_member": return group + "/members/" + quote(p["user_id"], safe=""), {}
     if name == "get_group_bans": return group + "/bans", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
     if name == "get_group_invites": return group + "/invites", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
     if name == "search_group_members": return group + "/members/search", {"params": {"query": p["query"]}}
@@ -162,6 +168,7 @@ PARAMS = {
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
     "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
     "get_group_members": ("group_id", "n", "offset", "sort", "roleId"),
+    "get_group_member": ("group_id", "user_id"),
     "get_group_bans": ("group_id", "n", "offset"),
     "get_group_invites": ("group_id", "n", "offset"),
     "search_group_members": ("group_id", "query"),
@@ -327,6 +334,15 @@ def _parse(name, model, response):
             raise ProtocolError() from None
         return {"accepted": True}
     data = response.json()
+    if name == "get_group_member":
+        # 规范里目标不是群成员时返回 HTTP 200 + 字面 null，和 get_instance 一样
+        # 是"查无此物"而不是协议违约。必须先判，不能让下面通用的
+        # `not isinstance(data, dict)` 把它当违约抛掉。
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise ProtocolError()
+        return GroupMember(**data)
     if name == "search_groups_strict":
         if not isinstance(data, list) or any(not isinstance(item, dict) or
             not isinstance(item.get("shortCode"), str) or not isinstance(item.get("discriminator"), str)
