@@ -32,6 +32,22 @@ def extract_at_qq(msg: Message) -> Optional[str]:
     return None
 
 
+async def _report_identity_mismatch(bot, qq_id, vrc_user_id):
+    """把「刚验证通过的身份」与「准入记录里的身份」不一致这件事报出去。
+
+    只报告，不改任何状态。B2 准入只要求「这个 `usr_` 在群组里」，所以有人可以
+    拿别人的标识进群，事后再验证自己的真账号。系统此刻同时握着两条身份，之前
+    没地方把它们并排看一眼。
+
+    报告是旁路：绑定已经成立。报告失败不能把「绑定成功」变成一条错误，所以包起来。
+    """
+    try:
+        from .group_admission import report_identity_mismatch
+        await report_identity_mismatch(bot, qq_user=qq_id, vrc_user_id=vrc_user_id)
+    except Exception as error:
+        logger.warning(f"[Admission] 身份不一致检查失败：{error}")
+
+
 # ── /bind ──
 
 bind_cmd = on_command("bind", priority=5, block=True)
@@ -210,6 +226,8 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     pending.verify_code_expires = None
     pending.bound_at = time.time()
     user_binding_store.set(pending)
+
+    await _report_identity_mismatch(bot, qq_id, pending.vrc_user_id)
 
     await confirm_cmd.finish(format_success(
         f"绑定成功！{pending.vrc_display_name} ({pending.vrc_user_id}) <-> QQ {qq_id}"

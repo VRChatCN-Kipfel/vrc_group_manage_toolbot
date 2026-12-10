@@ -648,6 +648,55 @@ async def admission_sweep(*, store=None, config_store=None, bot=None,
     return flipped
 
 
+def _mismatch_text(record, confirmed_vrc_user_id):
+    return "\n".join([
+        "⚠️ 账号验证通过的身份与准入记录不一致",
+        f"本群：{record.qq_group_id}",
+        f"申请人：{record.qq_user}",
+        f"准入时的身份：{record.vrc_user_id}",
+        f"刚验证通过的身份：{confirmed_vrc_user_id}",
+        f"关联申请：{record.linked_flag or '无'}",
+        f"准入状态：{record.state.value}",
+        "机器人按准入时的身份授予了角色。这次验证证明的是另 1 个账号。",
+        "不自动修正。猜哪个身份才对，代价是把角色加到或撤到错的人身上。请人工核对。",
+    ])
+
+
+async def report_identity_mismatch(bot, *, qq_user, vrc_user_id, store=None,
+                                   config_store=None):
+    """`#confirm` 验证通过的身份与准入记录里的身份不一致时，报到审核渠道。
+
+    两条身份来自不同时刻。准入记录记的是申请时声明（或从旧绑定继承）的那 1 个。
+    绑定记的是刚刚用 Bio 验证码证明过的那 1 个。
+
+    两者不同，意味着 B2 那条已知弱点被用上了：有人拿别人的 `usr_` 进了群，
+    角色加在那个账号上，事后验证的是自己的真账号。系统此刻同时握着这 2 个事实，
+    之前却没有地方把它们并排看一眼。
+
+    **只报告，不修正。** 自动修正等于猜哪个身份才是对的。猜错的代价是把角色从
+    无关的人身上撤掉，或者给错的人加角色。
+
+    逐条发给各自的审核渠道，不合并成 1 条：不同 QQ 群的审核渠道不该看到别的群的
+    申请人信息。
+    """
+    target = store if store is not None else admission_store
+    configs = config_store if config_store is not None else group_config_store
+    mismatched = [record for record in target.open_admissions(qq_user)
+                  if record.vrc_user_id and record.vrc_user_id != vrc_user_id]
+    if not mismatched:
+        return []
+    for record in mismatched:
+        config = configs.get(record.qq_group_id)
+        text = _mismatch_text(record, vrc_user_id)
+        for channel in review_targets(config, record.qq_group_id):
+            await _send(bot, channel, text)
+        audit_admission("review", flag=record.linked_flag, qq_group=record.qq_group_id,
+                        qq_user=qq_user, vrc_group=record.vrc_group_id,
+                        vrc_user=vrc_user_id,
+                        detail=f"绑定身份 {vrc_user_id} 与准入身份 {record.vrc_user_id} 不一致")
+    return mismatched
+
+
 async def _send(bot, target, text):
     """发纯文本。
 

@@ -397,16 +397,25 @@ class AdmissionStore:
             return None
         return max(matches, key=lambda record: (record.created_at, record.admission_id))
 
+    def open_admissions(self, qq_user: str, *, states=None) -> List[AdmissionRecord]:
+        """这个人仍然挂着的准入记录。
+
+        `states` 为空表示两种都算：已批准但还没入群，以及已在群。两者都代表着
+        "机器人认为自己给了这个人什么东西"，所以核对身份时都要看。
+        """
+        wanted = ({AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE}
+                  if states is None else set(states))
+        matches = [record for record in self._admissions.values()
+                   if record.qq_user == str(qq_user) and record.state in wanted]
+        return sorted(matches, key=lambda record: record.created_at)
+
     def active_admissions(self, qq_user: str) -> List[AdmissionRecord]:
         """这个人在**任意**群里仍然有效的那几条。
 
         两个 QQ 群绑同一个 VRChat 群组时，退掉其中一个不等于全局解绑：
         另外几条还 active，成员身份仍是事实。
         """
-        matches = [record for record in self._admissions.values()
-                   if record.qq_user == str(qq_user)
-                   and record.state is AdmissionState.ACTIVE]
-        return sorted(matches, key=lambda record: record.created_at)
+        return self.open_admissions(qq_user, states={AdmissionState.ACTIVE})
 
     def admissions_needing(self, vrc_group_id: str, vrc_user_id: str,
                            role_id: str) -> List[AdmissionRecord]:
