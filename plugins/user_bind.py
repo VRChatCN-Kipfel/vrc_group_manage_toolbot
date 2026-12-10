@@ -11,8 +11,10 @@ from nonebot.typing import T_State
 from ..utils import get_vrc_client, check_vrc_auth
 from ..services.vrc_adapter import call_vrc
 from ..services.authorization import authorize
-from ..services.user_binding import user_binding_store, BindingRecord
-from ..services.message_utils import ProtectedMatcher, format_success, format_error, send_long_message
+from ..services.user_binding import user_binding_store, BindingRecord, BindingStatus
+from ..services.message_utils import (
+    ProtectedMatcher, extract_at_qq, format_error, format_success, send_long_message,
+)
 from ..services.global_config import global_config
 
 
@@ -23,13 +25,20 @@ def generate_verify_code(length: int = 6) -> str:
     )
 
 
-def extract_at_qq(msg: Message) -> Optional[str]:
-    for seg in msg:
-        if seg.type == "at":
-            qq = seg.data.get("qq", "")
-            if qq and qq != "all":
-                return str(qq)
-    return None
+async def _report_identity_mismatch(bot, qq_id, vrc_user_id):
+    """把「刚验证通过的身份」与「准入记录里的身份」不一致这件事报出去。
+
+    只报告，不改任何状态。B2 准入只要求「这个 `usr_` 在群组里」，所以有人可以
+    拿别人的标识进群，事后再验证自己的真账号。系统此刻同时握着两条身份，之前
+    没地方把它们并排看一眼。
+
+    报告是旁路：绑定已经成立。报告失败不能把「绑定成功」变成一条错误，所以包起来。
+    """
+    try:
+        from .group_admission import report_identity_mismatch
+        await report_identity_mismatch(bot, qq_user=qq_id, vrc_user_id=vrc_user_id)
+    except Exception as error:
+        logger.warning(f"[Admission] 身份不一致检查失败：{error}")
 
 
 # ── /bind ──
@@ -77,7 +86,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
             vrc_user_id=user.id,
             vrc_display_name=user.displayName,
             bound_at=time.time(),
-            confirmed=True,
+            status=BindingStatus.ACTIVE,
         )
         user_binding_store.set(binding)
         await bind_cmd.finish(format_success(
@@ -99,7 +108,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         ))
 
     existing = user_binding_store.get_by_qq(str(event.user_id))
-    if existing and existing.confirmed:
+    if existing and existing.is_active:
         await bind_cmd.finish(format_error(
             f"你已经绑定了 {existing.vrc_display_name} ({existing.vrc_user_id})",
             "如需更换绑定，请先 /unbind",
@@ -127,7 +136,7 @@ async def handle_bind(bot: Bot, event: GroupMessageEvent, args: Message = Comman
         vrc_user_id=user.id,
         vrc_display_name=user.displayName,
         bound_at=time.time(),
-        confirmed=False,
+        status=BindingStatus.PENDING,
         verify_code=code,
         verify_code_expires=time.time() + global_config.verify_code_ttl,
     )
@@ -164,7 +173,7 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
             "请先使用 /bind <你的VRChat用户ID>",
         ))
 
-    if pending.confirmed:
+    if pending.is_active:
         await confirm_cmd.finish(format_success(
             f"你已绑定: {pending.vrc_display_name} ({pending.vrc_user_id})"
         ))
@@ -201,13 +210,17 @@ async def handle_confirm(bot: Bot, event: GroupMessageEvent):
     if not allowed:
         await confirm_cmd.finish(error_msg)
     current = user_binding_store.get_by_qq(qq_id)
-    if current is not pending or pending.confirmed or time.time() > (pending.verify_code_expires or 0):
+    if current is not pending or pending.is_active or time.time() > (pending.verify_code_expires or 0):
         await confirm_cmd.finish("待确认绑定已变化或过期，请重新发起绑定")
-    pending.confirmed = True
+    pending.status = BindingStatus.ACTIVE
+    # 这一步才是所有权证据：Bio 里的验证码对上了。强制绑定永远不写这个字段。
+    pending.verified_at = time.time()
     pending.verify_code = None
     pending.verify_code_expires = None
     pending.bound_at = time.time()
     user_binding_store.set(pending)
+
+    await _report_identity_mismatch(bot, qq_id, pending.vrc_user_id)
 
     await confirm_cmd.finish(format_success(
         f"绑定成功！{pending.vrc_display_name} ({pending.vrc_user_id}) <-> QQ {qq_id}"
@@ -285,7 +298,11 @@ async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
             await bindinfo_cmd.finish("该用户尚未绑定 VRChat 账号")
 
     source = "你" if target_qq == str(event.user_id) else f"QQ {target_qq}"
-    status = "✅ 已确认" if binding.confirmed else "⏳ 待验证"
+    status = {
+        BindingStatus.ACTIVE: "✅ 已确认",
+        BindingStatus.PENDING: "⏳ 待验证",
+        BindingStatus.REVOKED: "⛔ 已失效",
+    }[binding.status]
 
     msg = f"🔗 绑定信息\n"
     msg += "=" * 20 + "\n"
@@ -293,6 +310,9 @@ async def handle_bindinfo(bot: Bot, event: GroupMessageEvent):
     msg += f"VRChat: {binding.vrc_display_name}\n"
     msg += f"ID: {binding.vrc_user_id}\n"
     msg += f"状态: {status}\n"
+    # 失效原因必须能看见：记录不删除，那"为什么失效"就得跟着记录一起可查。
+    if binding.status == BindingStatus.REVOKED and binding.revoked_reason:
+        msg += f"失效原因: {binding.revoked_reason}\n"
 
     await bindinfo_cmd.finish(msg)
 

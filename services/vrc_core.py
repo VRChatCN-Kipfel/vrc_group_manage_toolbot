@@ -64,6 +64,35 @@ class SourceRef:
         return self.bot_id, self.actor, self.kind, self.group_id
 
 
+@dataclass(frozen=True, repr=False)
+class SystemSource:
+    """非消息事件的来源：本进程自己的代码触发，不对应任何 QQ 用户。
+
+    **保留真实的事件对象**（`GroupRequestEvent` 是真的，只是它不是
+    `MessageEvent`）。这样审计能写出"因为 flag=xxx 的申请产生了这次调用"，
+    调用不是无源之水。
+
+    为什么不做操作级白名单：Core 的授权链回答的是"**这个 QQ 用户**能不能通过
+    机器人做这件事"，而系统来源没有用户，对它没有可判定的对象。机器人进程本身
+    就是信任边界——能构造 `SystemSource` 的代码，同样能改掉任何声明表或白名单
+    本身。加一层限制挡不住写它的人，只挡住不写它的人，而后者本来就不会写。
+
+    真正的防护在别处，而且都已经在：`OperationSpec.validate`（参数形状）、
+    `_transport` 固定分支 + `quote(safe="")`（数据只能填参数槽，换不了端点）、
+    `freeze_registry`（运行期不能新增操作）、`_digest` 绑定、以及审计。
+    """
+
+    trigger: str
+    correlation_id: str
+    bot: object = field(compare=False, repr=False)
+    event: object = field(compare=False, repr=False)
+    issuer: object = field(compare=False, repr=False)
+
+    @property
+    def identity(self):
+        return ("system", self.trigger, self.correlation_id)
+
+
 @dataclass(frozen=True)
 class OperationSpec:
     key: str
@@ -243,10 +272,16 @@ class Submission:
 
 class VRCCore:
     def __init__(self, session, send_once, authorize, *, limits=None, clock=time.monotonic,
-                 jitter=lambda: 0.5, wall_clock=lambda: datetime.now(timezone.utc)):
+                 jitter=lambda: 0.5, wall_clock=lambda: datetime.now(timezone.utc),
+                 system_triggers=()):
         self.session, self.send_once, self.authorize = session, send_once, authorize
         self.limits, self.clock = limits or Limits(), clock
         self.jitter, self.wall_clock = jitter, wall_clock
+        triggers = frozenset(system_triggers)
+        if any(not isinstance(item, str) or not item for item in triggers):
+            raise ValueError("system_triggers must be non-empty strings")
+        # Core 不认识"入群申请"这种业务词，只知道"有一个被注入的触发源集合"。
+        self.system_triggers = triggers
         self.registry = {}
         self.frozen = False
         self.issuer = object()
@@ -277,6 +312,20 @@ class VRCCore:
         return SourceRef(bot_id, actor, "group" if group is not None else "private",
                          str(group) if group is not None else None, uuid.uuid4().hex, bot, event, self.issuer)
 
+    def system_source(self, trigger, correlation_id, bot, event):
+        """System-source factory. 只做形状校验，不做业务判断。
+
+        这里集中构造，是为了让"来源属于哪个 Core"这件事只有一个出处。触发源必须
+        在构造 Core 时被注入过，否则拒绝——注入发生在装配期，运行期改不了。
+        """
+        if trigger not in self.system_triggers:
+            raise ValueError("unregistered system trigger")
+        if not isinstance(correlation_id, str) or not correlation_id:
+            raise ValueError("system source needs a correlation id")
+        if bot is None or event is None:
+            raise ValueError("system source needs the real bot and event object")
+        return SystemSource(trigger, correlation_id, bot, event, self.issuer)
+
     def register_operation(self, spec):
         if self.frozen or spec.key in self.registry:
             raise ValueError("registry frozen or duplicate")
@@ -287,6 +336,14 @@ class VRCCore:
         self.registry = MappingProxyType(dict(self.registry))
 
     def _trusted(self, source):
+        if isinstance(source, SystemSource):
+            # 没有可以重新派生的身份字段（身份就是触发源 + 关联号本身），所以能验的
+            # 只有三件事实：来自本 Core、触发源被注入过、事件与 bot 是真的。
+            # 再往下验就要把业务事件类型判断下沉进 Core，而那是明知不成立的防护。
+            return (source.issuer is self.issuer
+                    and source.trigger in self.system_triggers
+                    and source.event is not None
+                    and source.bot is not None)
         return (isinstance(source, SourceRef) and source.issuer is self.issuer and
                 source.bot_id == str(source.bot.self_id) and source.actor == str(source.event.user_id) and
                 source.group_id == (str(source.event.group_id) if getattr(source.event, "group_id", None) is not None else None))
@@ -364,6 +421,9 @@ class VRCCore:
                 e.request.source.identity == request.source.identity for e in self.entries.values()) >= self.limits.per_source):
             reject = "queue_full"
         if reject:
+            # 没进队列就被拒的系统请求同样要留痕：参数形状错、registry 里没有这个
+            # 操作、来源不可信——这三种都是"内部代码写错了"，事后必须能看见。
+            self._audit_system(request, status=reject)
             return Submission(False, rid, reject)
         if spec.confirmation_required:
             # Token is single-use, but proof remains bound to this exact queued entry.
@@ -400,9 +460,37 @@ class VRCCore:
         except Exception:
             return False
 
+    async def _cleared(self, request, spec):
+        """执行前的授权判定。
+
+        系统来源不走授权链：那条链回答的是"这个 QQ 用户能不能通过机器人做这件事"，
+        系统来源没有用户，对它没有可判定的对象。代价是这条链原本会落一条授权审计
+        （`authorize` → `audit_decision`），跳过授权就连它一起跳过了——所以
+        `submit` 的拒绝分支和 `_finish` 必须为系统请求补一条审计，否则这一层
+        比补之前更糟。
+        """
+        if isinstance(request.source, SystemSource):
+            return True
+        return await self._authorized(request, spec)
+
+    def _audit_system(self, request, *, status, evidence="not_sent"):
+        """为系统来源的请求记一条审计。
+
+        位置选在统一收尾点而不是某个执行器里：绕开 `RoleService` 直接调 Core 的
+        调用同样逃不掉。Core 只认"有一个系统来源"，不认识业务含义。
+        """
+        if not isinstance(request, CoreRequest) or not isinstance(request.source, SystemSource):
+            return
+        source = request.source
+        params = request.params if isinstance(request.params, (dict, MappingProxyType)) else {}
+        from .audit import audit_system
+        audit_system(source.trigger, correlation_id=source.correlation_id,
+                     operation=request.operation_key, target=request.canonical_target,
+                     user=params.get("user_id"), status=status, evidence=evidence)
+
     async def _deliver(self, request, spec, result):
         try:
-            allowed = await asyncio.wait_for(self._authorized(request, spec), self.limits.attempt_timeout)
+            allowed = await asyncio.wait_for(self._cleared(request, spec), self.limits.attempt_timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             allowed = False
         if not allowed or self.closed:
@@ -447,6 +535,10 @@ class VRCCore:
         entry.state = "terminal"
         self.entries.pop(entry.request_id, None)
         entry.future.set_result(result)
+        # 统一收尾点：所有终端结果（含队列里过期、取消）都在这里过一次审计。
+        # 系统来源没有授权判定可记，这条审计就是它的替代物。
+        self._audit_system(entry.request, status=result.status,
+                           evidence=result.execution_evidence)
         self._purge()
         record = {"schema_version": 1, "request_id": result.request_id, "operation": result.operation_key,
                   "generation": result.session_generation, "status": result.status,
@@ -501,7 +593,7 @@ class VRCCore:
             if generation != entry.generation or (expected is not None and expected != generation):
                 return self._result(entry, "session_changed"), None
             entry.state = "authorizing"
-            if not await self._authorized(entry.request, entry.spec):
+            if not await self._cleared(entry.request, entry.spec):
                 return self._result(entry, "permission_denied"), None
             blocked = self._blocked(entry)
             if blocked:

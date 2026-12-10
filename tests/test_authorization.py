@@ -39,7 +39,9 @@ class AuthorizationTests(unittest.TestCase):
         lp.register_node = lambda key, desc, default: self.nodes.append(key)
         lp.register_context_provider = self.providers.append
         package = ModuleType("services")
-        package.__path__ = []
+        # 真目录而不是空列表：`from . import atomic_json` 这种相对导入要能解析到
+        # 真实文件。空 __path__ 会让它报 "cannot import name ... from 'services'"。
+        package.__path__ = [str(ROOT / "services")]
         # audit 是纯函数模块，但授权层在运行时导入它；桩包下必须存在，
         # 否则 ModuleNotFoundError。
         audit = ModuleType("services.audit")
@@ -60,7 +62,7 @@ class AuthorizationTests(unittest.TestCase):
         self.config = SimpleNamespace(default_vrc_group="grp_test", admin_ops_enabled=True,
                                       allow_user_bind=True, is_command_enabled=lambda key: True)
         self.auth._group_config = lambda group_id: self.config
-        self.auth._binding = lambda user_id: SimpleNamespace(confirmed=True)
+        self.auth._binding = lambda user_id: SimpleNamespace(vrc_user_id="usr_test", is_active=True)
         self.bot = SimpleNamespace(config=SimpleNamespace(superusers=set()))
 
     @staticmethod

@@ -4,7 +4,9 @@ import time
 import re
 from urllib.parse import quote
 
+from . import vrc_ids
 from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
+from .admission_types import TriggerKind
 from .authorization import authorize
 from .message_utils import core_error
 from ..utils import get_vrc_client
@@ -20,6 +22,11 @@ READS = {
     "get_group": ({"instances", "bindgroup_manage"}, Group, True),
     "get_group_instances": ({"instances"}, [Instance], True),
     "get_group_members": ({"gmembers"}, [GroupMember], True),
+    # 单人成员查询。与 group_roles.py 的成员读取是两条独立路径：那条服务于
+    # "给这个成员增删角色"（读 before/after 角色集合），这条只回答"这个人在
+    # 不在群里、处于什么状态"。刻意不复用，因为两者对 HTTP200+null 的解释
+    # 必须一致、但各自的上层处理完全不同。
+    "get_group_member": ({"gmembers"}, GroupMember, True),
     "get_group_bans": ({"gbans"}, [GroupMember], True),
     "get_group_invites": ({"ginvites"}, [GroupMember], True),
     "search_group_members": ({"gsearch"}, [GroupMember], True),
@@ -60,9 +67,13 @@ WRITES = {
 }
 _core = None
 
+# 装配期注入给 Core 的触发源集合。Core 只认"这个字符串被注册过"，
+# 不认识"入群申请"这类业务概念——概念下沉到 Core 会让它不再通用。
+SYSTEM_TRIGGERS = frozenset(item.value for item in TriggerKind)
+
 
 def _id(value, prefix):
-    return isinstance(value, str) and bool(re.fullmatch(prefix + r"[A-Za-z0-9-]+", value))
+    return vrc_ids.is_id(value, prefix)
 
 
 # 规范里 CalendarEventCategory / CalendarEventPlatform 的固定枚举。
@@ -82,6 +93,7 @@ def _transport(name, p):
     if name == "get_group": return group, {}
     if name == "get_group_instances": return group + "/instances", {}
     if name == "get_group_members": return group + "/members", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0), **({"sort": p["sort"]} if "sort" in p else {}), **({"roleId": p["roleId"]} if "roleId" in p else {})}}
+    if name == "get_group_member": return group + "/members/" + quote(p["user_id"], safe=""), {}
     if name == "get_group_bans": return group + "/bans", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
     if name == "get_group_invites": return group + "/invites", {"params": {"n": p.get("n", 20), "offset": p.get("offset", 0)}}
     if name == "search_group_members": return group + "/members/search", {"params": {"query": p["query"]}}
@@ -162,6 +174,7 @@ PARAMS = {
     "get_user": ("user_id",), "get_instance": ("instance_id",), "get_current_user": (),
     "get_group": ("group_id", "target_qq_group_id"), "get_group_instances": ("group_id",),
     "get_group_members": ("group_id", "n", "offset", "sort", "roleId"),
+    "get_group_member": ("group_id", "user_id"),
     "get_group_bans": ("group_id", "n", "offset"),
     "get_group_invites": ("group_id", "n", "offset"),
     "search_group_members": ("group_id", "query"),
@@ -327,6 +340,15 @@ def _parse(name, model, response):
             raise ProtocolError() from None
         return {"accepted": True}
     data = response.json()
+    if name == "get_group_member":
+        # 规范里目标不是群成员时返回 HTTP 200 + 字面 null，和 get_instance 一样
+        # 是"查无此物"而不是协议违约。必须先判，不能让下面通用的
+        # `not isinstance(data, dict)` 把它当违约抛掉。
+        if data is None:
+            return None
+        if not isinstance(data, dict):
+            raise ProtocolError()
+        return GroupMember(**data)
     if name == "search_groups_strict":
         if not isinstance(data, list) or any(not isinstance(item, dict) or
             not isinstance(item.get("shortCode"), str) or not isinstance(item.get("discriminator"), str)
@@ -364,7 +386,7 @@ def _parse(name, model, response):
     return model(**data)
 
 
-def build_core(client, authorization=authorize):
+def build_core(client, authorization=authorize, system_triggers=SYSTEM_TRIGGERS):
     from .group_roles import role_operations, role_transport
     role_specs = {spec.key: spec for spec in role_operations()}
     async def send_once(lease, spec, params):
@@ -382,7 +404,7 @@ def build_core(client, authorization=authorize):
             if not isinstance(data, list) or len(data) > kwargs["params"]["n"]:
                 raise ProtocolError("page_response_exceeds_requested_limit")
         return response
-    core = VRCCore(client.auth, send_once, authorization)
+    core = VRCCore(client.auth, send_once, authorization, system_triggers=system_triggers)
     for name, (actions, model, target) in READS.items():
         for action in actions:
             core.register_operation(OperationSpec(action.lower() + "__" + name, action, "GET",
@@ -486,6 +508,26 @@ async def call_vrc(bot, event, action, target, operation, *args, **kwargs):
         return True, result.data, None
     _log_operation(action, name, target, result, ok=False, source=source)
     return False, None, core_error(result)
+
+
+async def read_group_member(source, vrc_group_id, vrc_user_id):
+    """单人成员查询，只回答"这个 `usr_` 在不在这个群组、处于什么状态"。
+
+    `source` 可以是人的消息来源，也可以是系统来源——这条读同时服务命令与准入。
+
+    **操作键固定在适配层**：调用方只给目标，不能自己拼 operation key。准入模块
+    一旦能拼键，`_transport` 的固定分支与 `_validate` 就都不再是它的约束了。
+
+    返回 `(成员或 None, 错误码或 None)`。两个都是 `None` 时含义是"不在此群组"
+    （规范用 HTTP200 + 字面 null 表达这件事），**不是**查询失败。
+    """
+    core = get_vrc_core()
+    result = await core.execute(CoreRequest(
+        source, "gmembers__get_group_member", vrc_group_id,
+        {"group_id": vrc_group_id, "user_id": vrc_user_id}))
+    if result.status != "succeeded" or result.delivery_status != "allowed":
+        return None, result.safe_error_code or result.status
+    return result.data, None
 
 
 def _log_rejected(action, operation_name, target, code, reason, source=None):

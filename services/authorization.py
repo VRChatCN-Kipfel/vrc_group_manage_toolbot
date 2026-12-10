@@ -52,6 +52,19 @@ ACTIONS = {
     "grole_read": Action("vrc.group.roles.read", "查看群角色", bound_group=True, category="admin"),
     "grole_manage": Action("vrc.group.roles.manage", "管理角色定义", bound_group=True, category="admin"),
     "grequests": Action("vrc.group.requests.read", "查询入群申请", bound_group=True, category="admin"),
+    # QQ 侧入群申请的人工放行/拒绝。与下面两个 VRChat 侧的 accept/reject 是两回事：
+    # 这里处理的是 QQ 群的加群申请，节点也不在 vrc.group.requests 名下。
+    # 不带 bound_group，因为它处理的目标是 flag 自带的 QQ 群，不是 VRChat 群组；
+    # 目标群通过 target_qq_group_id 交给 LuckPerms 作条件。
+    "gjoinpass": Action("vrc.group.qqadmission.accept", "批准 QQ 入群申请", "both"),
+    "gjoinreject": Action("vrc.group.qqadmission.reject", "拒绝 QQ 入群申请", "both"),
+    # 查看类。两个动作共用 1 个节点：它们回答的是同一个问题「这条申请怎么了」，
+    # 拆成两个节点只会让部署者多配一条规则。
+    "gjoinlist": Action("vrc.group.qqadmission.read", "查看待处理的 QQ 入群申请", "both"),
+    "gjoinlog": Action("vrc.group.qqadmission.read", "查看 QQ 入群申请的处置记录", "both"),
+    # 解锁卡住的申请。单独一个节点而不是复用 accept：它不批准任何东西，只把
+    # 「可能已经动过」这个判断交回给人。想只让少数人能解锁时，这个节点才有用。
+    "gjoinrecover": Action("vrc.group.qqadmission.recover", "解锁卡住的 QQ 入群申请", "both"),
     "gaccept": Action("vrc.group.requests.accept", "批准入群申请", bound_group=True, category="admin"),
     "greject": Action("vrc.group.requests.reject", "拒绝入群申请", bound_group=True, category="admin"),
     "gannounce": Action("vrc.group.announcements.create", "发布群公告", bound_group=True, category="admin"),
@@ -105,6 +118,20 @@ def _binding(user_id):
     return user_binding_store.get_by_qq(str(user_id))
 
 
+def _binding_state(binding):
+    """绑定此刻对授权有用的事实：绑的是谁、还有没有效。
+
+    状态语义由 `user_binding` 负责（`is_active` 只认 `ACTIVE`），这里只做
+    取值，不在这里解释"什么算可用"——否则两处判断迟早会不一致。
+
+    快照只需要这两项。授权前后比对的是**决策依据**有没有变，不是整条记录：
+    记录里改个显示名不该让正在进行的操作作废，而"有效 → 失效"必须作废。
+    """
+    if binding is None:
+        return (None, False)
+    return (binding.vrc_user_id, binding.is_active)
+
+
 # 仅在本次检查期间绑定已解析目标；子任务继承上下文，检查结束即恢复。
 _target_context = ContextVar("vrc_authorization_target", default=None)
 
@@ -126,7 +153,7 @@ class VRCContextProvider:
 
     async def __call__(self, bot, event, current_ctx):
         binding = _binding(event.user_id)
-        result = {"vrc_account_bound": "true" if binding and binding.confirmed else "false"}
+        result = {"vrc_account_bound": "true" if binding is not None and binding.is_active else "false"}
         selected = _target_context.get()
         if selected is not None:
             checked_bot, checked_event, target, target_qq = selected
@@ -215,7 +242,7 @@ async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[
             return False, "❌ 目标 QQ 群号格式无效"
         token = _target_context.set((bot, event, target, target_qq_group_id))
         binding = _binding(event.user_id)
-        binding_snapshot = (getattr(binding, "vrc_user_id", None), bool(binding and binding.confirmed))
+        binding_snapshot = _binding_state(binding)
         if group:
             config = _group_config(event.group_id)
             key = action.enabled_key or action_name
@@ -233,7 +260,7 @@ async def _authorize(bot, event, action_name: str, *, target_group_id: Optional[
         if not allowed.allowed:
             return False, f"❌ 缺少权限节点：{action.node}"
         current_binding = _binding(event.user_id)
-        if (getattr(current_binding, "vrc_user_id", None), bool(current_binding and current_binding.confirmed)) != binding_snapshot:
+        if _binding_state(current_binding) != binding_snapshot:
             return False, "❌ 检查期间账号绑定已变化，请重新操作"
         if group:
             current = _group_config(event.group_id)

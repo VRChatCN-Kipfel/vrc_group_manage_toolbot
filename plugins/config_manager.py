@@ -5,13 +5,110 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
 from nonebot.params import CommandArg
 
 from ..services.authorization import ACTIONS, authorize
-from ..services.group_config import COMMAND_DEFAULTS, group_config_store
-from ..services.message_utils import send_long_message
+from ..services.group_config import (
+    COMMAND_DEFAULTS, BindingMode, EnforceMode, group_config_store,
+)
+from ..services.message_utils import format_error, send_long_message
 from ..services.event_payload import (
     ALL_KEY, PUSHABLE_TYPES, TYPE_ALIASES, expand_selector, resolve_type,
 )
 
 config_cmd = on_command("bot", priority=5, block=True)
+
+_ADMISSION_HELP = (
+    "入群准入（逐群配置，由本群受 LuckPerms 授权的管理员调整）\n"
+    "#bot admission — 查看当前配置\n"
+    "#bot admission on|off — 开关准入（默认关）\n"
+    "#bot admission enforce strict|audit|off — 证据不达标时怎么办\n"
+    "#bot admission binding B1|B2|B3 — 要求的最低证据等级\n"
+    "#bot admission channel <群号> [<群号>…] — 推送去向（多个就逐项发）\n"
+    "#bot admission channel clear — 回退到本群\n"
+    "#bot admission roles add <grol_…> [<grol_…>…] — 准入时授予\n"
+    "#bot admission roles remove <grol_…> [<grol_…>…] — 准入时撤销\n"
+    "#bot admission roles clear add|remove — 清空该组\n"
+    "角色只接受 ID（grol_…），不接受角色名：名字可以被改名冒充。"
+)
+
+
+def _admission_status(config):
+    channel = "、".join(config.review_channel) or "（回退本群）"
+    return "\n".join([
+        "入群准入（改完立即生效）",
+        f"开关：{'on' if config.admission_enabled else 'off'}",
+        f"证据不达标：{config.enforce_mode.value}",
+        f"要求等级：{config.binding_mode.value}",
+        f"推送去向：{channel}",
+        f"准入时授予：{'、'.join(config.auto_roles.get('add', [])) or '无'}",
+        f"准入时撤销：{'、'.join(config.auto_roles.get('remove', [])) or '无'}",
+        "off 只能配 B1：它把门槛压到 B1，再要求更高就是自相矛盾。",
+    ])
+
+
+def admit_command(config, parts):
+    """把 `#bot admission …` 的参数作用到 `config` 上（只改内存，不保存、不发消息）。
+
+    返回 `None` 表示已生效；返回 `(标题, 用法)` 表示参数不合法，此时**什么都没改**。
+    抽成独立函数是为了能直接测：命令的解析规则比处理器本身更容易写错。
+    """
+    if len(parts) < 2:
+        # 查看动作由调用方先处理掉；这里兜住"只有 #bot admission 一个词"的情况，
+        # 免得漏了前置判断就 IndexError。
+        return ("未知的准入子命令", None)
+    action = parts[1].lower()
+    if action in {"on", "off"} and len(parts) == 2:
+        config.admission_enabled = action == "on"
+        return None
+    if action == "enforce" and len(parts) == 3:
+        try:
+            config.enforce_mode = EnforceMode(parts[2].lower())
+        except ValueError:
+            return ("未知的处置模式", "用法：#bot admission enforce strict|audit|off")
+        return None
+    if action == "binding" and len(parts) == 3:
+        try:
+            config.binding_mode = BindingMode(parts[2].upper())
+        except ValueError:
+            return ("未知的证据等级", "用法：#bot admission binding B1|B2|B3")
+        return None
+    if action in {"channel", "channels", "review"} and len(parts) >= 3:
+        tail = parts[2:]
+        config.review_channel = [] if tail[0].lower() in {"clear", "none"} else tail
+        return None
+    if action == "roles" and len(parts) == 4 and parts[2].lower() in {"clear", "none"}:
+        name = parts[3].lower()
+        if name not in {"add", "remove"}:
+            return ("未知的角色组", "角色组只有 add 与 remove")
+        config.auto_roles = {key: list(config.auto_roles.get(key, []))
+                             for key in ("add", "remove")}
+        config.auto_roles[name] = []
+        return None
+    if action == "roles" and len(parts) >= 4 and parts[2].lower() in {"add", "remove"}:
+        name = parts[2].lower()
+        tail = parts[3:]
+        current = list(config.auto_roles.get(name, []))
+        values = [] if tail[0].lower() in {"clear", "none"} else (
+            current + [item for item in tail if item not in current])
+        # 先规整成两个键，再写这一个：别让 `auto_roles` 变成别的形状。
+        config.auto_roles = {key: list(config.auto_roles.get(key, []))
+                             for key in ("add", "remove")}
+        config.auto_roles[name] = values
+        return None
+    return ("未知的准入子命令", None)
+
+
+async def _save(config, message="业务配置已保存；LuckPerms 授权未修改。"):
+    """保存并**如实报错**。
+
+    配置的校验在 `GroupConfig.validate()` 里（`off + B2/B3` 就在这里被拒）。
+    不吞掉那条信息：告诉管理员哪里矛盾，比让他以为已保存要重要得多。
+    """
+    try:
+        group_config_store.set(config)
+    except ValueError as error:
+        await config_cmd.finish(format_error("配置未保存", str(error)))
+    await config_cmd.finish(message)
+
+
 LEGACY_ACTIONS = {"permission", "settemppermission", "cleartemppermission", "temppermissions", "blacklist"}
 
 # 类型别名 → 完整类型名的反查，供帮助展示。
@@ -55,6 +152,7 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
         await config_cmd.finish(
             "业务配置管理\n#bot status / list\n#bot enable <命令> / disable <命令>\n"
             "#bot switch admin_ops|user_bind on|off\n#bot notify [类型|all] [on|off]\n"
+            "#bot admission — 入群准入（on/off、enforce、binding、channel、roles）\n"
             "#bot reset [命令]\n"
             "授权、继承、限时权限和限制名单请使用 /lp；不再使用数字等级。"
         )
@@ -66,7 +164,9 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
             "需要封禁某个用户时用负权限：/lp user <id> permission set vrc.* false\n"
             "（不再有独立的限制标记节点，详见配置指南）"
         )
-    config = group_config_store.get(str(event.group_id))
+    # 在**副本**上改。`get()` 返回的是存储里同一个对象，直接改它的话，校验失败时
+    # 非法值已经进了运行中的配置——管理员看到「配置未保存」，实际配置却变了。
+    config = group_config_store.get(str(event.group_id)).model_copy(deep=True)
 
     # ── notify：按通知类型订阅 ──
     if subcmd == "notify":
@@ -92,6 +192,18 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
         await config_cmd.finish(
             f"已将「{scope}」共 {len(affected)} 类通知设为 {state}。\n"
             "推送仍需群已绑定 VRChat 群组（#bindgroup）。")
+
+    # ── admission：入群准入（逐群配置） ──
+    if subcmd in {"admission", "admit"}:
+        if len(parts) == 1 or parts[1].lower() in {"show", "status"}:
+            await config_cmd.finish(_admission_status(config))
+        error = admit_command(config, parts)
+        if error is not None:
+            title, hint = error
+            if hint is None:
+                await config_cmd.finish(f"{title}\n{_ADMISSION_HELP}")
+            await config_cmd.finish(format_error(title, hint))
+        await _save(config, "准入配置已保存；LuckPerms 授权未修改。")
 
     if subcmd == "status":
         subscribed = [k for k in PUSHABLE_TYPES if config.is_notification_enabled(k)]
@@ -131,5 +243,4 @@ async def handle_config(bot: Bot, event: GroupMessageEvent, args: Message = Comm
     else:
         await config_cmd.finish("未知子命令；使用 #bot 查看帮助")
     # finish 只在保存成功后发出；保存异常不伪装成功。
-    group_config_store.set(config)
-    await config_cmd.finish("业务配置已保存；LuckPerms 授权未修改。")
+    await _save(config)
