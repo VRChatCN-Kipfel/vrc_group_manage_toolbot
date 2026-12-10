@@ -72,6 +72,7 @@ class Intent:
     admission_id: str
     sub_type: str
     qq_group_id: str
+    qq_user: str
     vrc_group_id: Optional[str]
     vrc_user_id: Optional[str]
     steps: Tuple[Step, ...]
@@ -100,6 +101,7 @@ class Intent:
         """给人看的说明。不含任何凭据，也不下结论。"""
         lines = [f"申请标识：{self.flag}",
                  f"来源 QQ 群：{self.qq_group_id}",
+                 f"申请人：{self.qq_user}",
                  f"目标 VRChat 群组：{self.vrc_group_id or '未绑定'}",
                  f"VRChat 用户：{self.vrc_user_id or '未解析'}"]
         add, remove = self.add_roles(), self.remove_roles()
@@ -177,12 +179,12 @@ def review_targets(cfg: GroupConfig, qq_group_id) -> Tuple[str, ...]:
 
 
 def build_intent(*, flag: str, admission_id: str, sub_type: str, qq_group_id: str,
-                 vrc_group_id: Optional[str], vrc_user_id: Optional[str],
+                 qq_user: str, vrc_group_id: Optional[str], vrc_user_id: Optional[str],
                  cfg: GroupConfig, snapshot=None,
                  shortfall=()) -> Intent:
     return Intent(
         flag=flag, admission_id=admission_id, sub_type=sub_type,
-        qq_group_id=str(qq_group_id), vrc_group_id=vrc_group_id,
+        qq_group_id=str(qq_group_id), qq_user=str(qq_user), vrc_group_id=vrc_group_id,
         vrc_user_id=vrc_user_id,
         steps=build_steps(cfg, flag=flag, sub_type=sub_type),
         shortfall=tuple(shortfall),

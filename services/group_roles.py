@@ -190,6 +190,14 @@ class RoleError(ValueError):
     pass
 
 
+class RoleUnchanged(RoleError):
+    """角色已经在目标状态，没有提交任何变更。
+
+    单独一个类型而不是一条错误消息：调用方要据此记 `skipped` 而不是 `failed`。
+    靠比对消息文本来区分，改一次措辞就悄悄失效。
+    """
+
+
 def select_role(roles, reference):
     exact_ids = [role for role in roles if role["id"] == reference]
     matches = exact_ids or [role for role in roles if role["name"] == reference]
@@ -282,7 +290,7 @@ class RoleService:
         before = frozenset(member["roleIds"])
         after = before | {role["id"]} if kind == "add" else before - {role["id"]}
         if after == before:
-            raise RoleError("角色已处于目标状态，未提交变更")
+            raise RoleUnchanged("角色已处于目标状态，未提交变更")
         request = CoreRequest(source, _KEYS[kind], group,
             MappingProxyType({"group_id": group, "user_id": user, "role_id": role["id"]}),
             deadline=self.core.clock() + min(30, self.core.limits.max_deadline),

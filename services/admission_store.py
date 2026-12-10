@@ -84,6 +84,7 @@ class AdmissionRecord:
     operator_id: Optional[str] = None
     granted_roles: List[dict] = field(default_factory=list)   # 本次实际执行过的增删（实测差量）
     needed_roles: List[str] = field(default_factory=list)     # 本次宣告需要的角色（补偿按它判共享）
+    steps: List[dict] = field(default_factory=list)           # 逐步结果，每步结束就落盘
     revoked_at: Optional[float] = None
     end_reason: Optional[str] = None
 
@@ -144,6 +145,7 @@ def _admission_to_dict(record):
         "operator_id": record.operator_id, "entry_path": record.entry_path,
         "granted_roles": [dict(item) for item in record.granted_roles],
         "needed_roles": list(record.needed_roles),
+        "steps": [dict(item) for item in record.steps],
         "revoked_at": record.revoked_at, "end_reason": record.end_reason,
     }
 
@@ -157,6 +159,9 @@ def _admission_from_dict(raw):
     needed = raw.get("needed_roles") or []
     if not isinstance(needed, list) or any(not isinstance(item, str) for item in needed):
         raise ValueError("准入记录的宣告角色必须是字符串数组")
+    steps = raw.get("steps") or []
+    if not isinstance(steps, list) or any(not isinstance(item, dict) for item in steps):
+        raise ValueError("准入记录的步骤结果必须是对象数组")
     return AdmissionRecord(
         admission_id=raw["admission_id"], qq_group_id=raw["qq_group_id"],
         qq_user=raw["qq_user"], vrc_group_id=raw.get("vrc_group_id"),
@@ -165,7 +170,7 @@ def _admission_from_dict(raw):
         linked_flag=raw.get("linked_flag"), created_at=raw["created_at"],
         joined_at=raw.get("joined_at"), operator_id=raw.get("operator_id"),
         entry_path=raw["entry_path"], granted_roles=[dict(i) for i in granted],
-        needed_roles=list(needed),
+        needed_roles=list(needed), steps=[dict(i) for i in steps],
         revoked_at=raw.get("revoked_at"), end_reason=raw.get("end_reason"))
 
 

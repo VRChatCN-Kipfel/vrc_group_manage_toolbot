@@ -94,7 +94,7 @@ class StepAssemblyTests(unittest.TestCase):
 class IntentShapeTests(unittest.TestCase):
     def build(self, steps=None):
         return Intent(flag="f1", admission_id="adm-1", sub_type="add", qq_group_id="200",
-                      vrc_group_id=GROUP, vrc_user_id="usr_a",
+                      qq_user="100", vrc_group_id=GROUP, vrc_user_id="usr_a",
                       steps=steps or steps_of(make_config(auto_roles={"add": ["grol_a"]})),
                       shortfall=(), needed=(), cfg_digest="d")
 
@@ -122,9 +122,9 @@ class IntentShapeTests(unittest.TestCase):
         self.assertIn("准入时撤销", text)
         # 缺口要能看见，否则"为什么不放行"没法解释给人听。
         short = Intent(flag="f1", admission_id="adm-1", sub_type="add",
-                       qq_group_id="200", vrc_group_id=GROUP, vrc_user_id="usr_a",
-                       steps=steps_of(cfg), shortfall=(EvidenceKind.OWNERSHIP,),
-                       needed=(), cfg_digest="d")
+                       qq_group_id="200", qq_user="100", vrc_group_id=GROUP,
+                       vrc_user_id="usr_a", steps=steps_of(cfg),
+                       shortfall=(EvidenceKind.OWNERSHIP,), needed=(), cfg_digest="d")
         self.assertIn("ownership", short.preview())
 
 
@@ -184,10 +184,11 @@ class BuildIntentTests(unittest.TestCase):
         snap = snapshot([{"id": "grol_base", "name": "B", "isAddedOnJoin": True}])
         built = intent.build_intent(
             flag="f1", admission_id="adm-1", sub_type="add", qq_group_id="200",
-            vrc_group_id=GROUP, vrc_user_id="usr_a", cfg=cfg, snapshot=snap,
+            qq_user="100", vrc_group_id=GROUP, vrc_user_id="usr_a", cfg=cfg, snapshot=snap,
             shortfall=[EvidenceKind.MEMBERSHIP])
         self.assertEqual((built.flag, built.admission_id, built.sub_type),
                          ("f1", "adm-1", "add"))
+        self.assertEqual(built.qq_user, "100")
         self.assertEqual(built.needed, ("grol_a", "grol_base"))
         self.assertEqual(built.shortfall, (EvidenceKind.MEMBERSHIP,))
         self.assertEqual(built.cfg_digest, intent.cfg_digest(cfg))
@@ -197,7 +198,7 @@ class BuildIntentTests(unittest.TestCase):
         """解析失败也要能组装意图——否则"推到人工"那一步没有东西可推。"""
         built = intent.build_intent(
             flag="f1", admission_id="adm-1", sub_type="add", qq_group_id="200",
-            vrc_group_id=None, vrc_user_id=None, cfg=make_config())
+            qq_user="100", vrc_group_id=None, vrc_user_id=None, cfg=make_config())
         self.assertIsNone(built.vrc_user_id)
         self.assertIsNone(built.vrc_group_id)
         self.assertIn("未解析", built.preview())

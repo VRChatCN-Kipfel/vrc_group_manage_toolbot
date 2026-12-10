@@ -128,3 +128,19 @@ class DepLevel(str, Enum):
 
     MUST_SUCCEED = "must_succeed"
     MUST_BE_KNOWN = "must_be_known"
+
+
+class StepStatus(str, Enum):
+    """这一步**做成了没有**。注意它与补偿流程的词汇不是一套，别合并。
+
+    `SKIPPED` 必须存在：前置条件不满足、角色已在目标状态、配置中途被改，这些都是
+    "没做"，不是"失败"。写成 `FAILED` 会在审计里堆出一片假失败，也会让人去找
+    一个根本不存在的故障。
+
+    `OUTCOME_UNKNOWN` 也不等于失败：请求可能已经生效了。它禁止自动重放。
+    """
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    OUTCOME_UNKNOWN = "outcome_unknown"
