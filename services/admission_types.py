@@ -96,3 +96,15 @@ class LinkKind(str, Enum):
 
     CONFIRMED = "confirmed"
     UNKNOWN = "unknown"
+
+
+class TriggerKind(str, Enum):
+    """会引出系统来源调用的三件事。
+
+    这个词表同时是 `build_core` 注入给 Core 的触发源集合——Core 不认识
+    "入群申请"这种业务词，只认"有一个被注入的触发源集合"，运行期改不了。
+    """
+
+    GROUP_REQUEST = "group_request"
+    GROUP_INCREASE = "group_increase"
+    GROUP_DECREASE = "group_decrease"

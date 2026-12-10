@@ -5,6 +5,7 @@ import re
 from urllib.parse import quote
 
 from .vrc_core import VRCCore, OperationSpec, CoreRequest, ProtocolError
+from .admission_types import TriggerKind
 from .authorization import authorize
 from .message_utils import core_error
 from ..utils import get_vrc_client
@@ -64,6 +65,10 @@ WRITES = {
     "close_instance": ("gclose", Instance),
 }
 _core = None
+
+# 装配期注入给 Core 的触发源集合。Core 只认"这个字符串被注册过"，
+# 不认识"入群申请"这类业务概念——概念下沉到 Core 会让它不再通用。
+SYSTEM_TRIGGERS = frozenset(item.value for item in TriggerKind)
 
 
 def _id(value, prefix):
@@ -380,7 +385,7 @@ def _parse(name, model, response):
     return model(**data)
 
 
-def build_core(client, authorization=authorize):
+def build_core(client, authorization=authorize, system_triggers=SYSTEM_TRIGGERS):
     from .group_roles import role_operations, role_transport
     role_specs = {spec.key: spec for spec in role_operations()}
     async def send_once(lease, spec, params):
@@ -398,7 +403,7 @@ def build_core(client, authorization=authorize):
             if not isinstance(data, list) or len(data) > kwargs["params"]["n"]:
                 raise ProtocolError("page_response_exceeds_requested_limit")
         return response
-    core = VRCCore(client.auth, send_once, authorization)
+    core = VRCCore(client.auth, send_once, authorization, system_triggers=system_triggers)
     for name, (actions, model, target) in READS.items():
         for action in actions:
             core.register_operation(OperationSpec(action.lower() + "__" + name, action, "GET",

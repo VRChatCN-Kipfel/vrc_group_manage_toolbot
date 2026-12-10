@@ -61,6 +61,33 @@ def audit_decision(action, *, allowed, source=None, target=None,
     log(f"AUDIT AUTH {verdict} {detail}")
 
 
+def audit_system(trigger, *, correlation_id=None, operation=None, target=None,
+                 user=None, status=None, evidence=None):
+    """系统来源（不是人发命令）产生的一次调用。
+
+    这条是为了**替代被跳过的那条授权审计**：系统来源没有 QQ 用户，走不了
+    授权链，而授权链原本会落一条 `audit_decision`。不补的话，"给系统来源
+    跳过授权"这个动作反而让审计比补之前更少。
+
+    `correlation_id` 把同一次准入产生的多条调用串在一起，`trigger` 说明是
+    哪类事件引发的。失败用 WARNING，成功用 INFO——和授权判定同样的口径。
+    """
+    logger = _logger()
+    if logger is None:
+        return
+    detail = " ".join([
+        f"trigger={trigger}",
+        f"correlation={correlation_id or '-'}",
+        f"operation={operation or '-'}",
+        f"target={target or '-'}",
+        f"user={user or '-'}",
+        f"status={status or '-'}",
+        f"evidence={evidence or '-'}",
+    ])
+    log = logger.info if status == "succeeded" else logger.warning
+    log(f"AUDIT SYSTEM {detail}")
+
+
 def audit_ws_drop(reason, *, event_type=None, detail=None):
     """WS 事件被丢弃。丢弃意味着「事件到了但我们没处理」，必须能统计。"""
     logger = _logger()
