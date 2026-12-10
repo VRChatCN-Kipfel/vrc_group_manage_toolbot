@@ -174,8 +174,8 @@ class ManualCase(unittest.IsolatedAsyncioTestCase):
             role_service=kwargs.pop("role_service", self.roles), core=self.core,
             authorizer=authorizer, clock=lambda: 10.0, **kwargs)
 
-    async def reject_it(self, flag=FLAG, *, authorizer=allow):
-        return await plugin.run_joinreject(self.bot, self.event, flag,
+    async def reject_it(self, text=FLAG, *, authorizer=allow):
+        return await plugin.run_joinreject(self.bot, self.event, text,
                                            store=self.store, authorizer=authorizer)
 
     def pending(self):
@@ -239,6 +239,33 @@ class JoinPassTests(ManualCase):
 
 
 class JoinRejectTests(ManualCase):
+    async def test_reject_without_a_reason_still_works(self):
+        text = await self.reject_it()
+        self.assertIs(self.pending().state, PendingState.REJECTED)
+        self.assertIsNone(self.pending().rejected_reason)
+        self.assertNotIn("理由：", text)
+
+    async def test_reject_reason_is_kept_on_the_record(self):
+        """拒绝之后这条申请只剩一个状态，理由不写就彻底没有了。"""
+        text = await self.reject_it(f"{FLAG} 不是社团成员")
+        self.assertIn("不是社团成员", text)
+        self.assertEqual(self.pending().rejected_reason, "不是社团成员")
+        # 落盘：换个实例读回来仍在。
+        reloaded = store_module.AdmissionStore().get_pending(FLAG)
+        self.assertEqual(reloaded.rejected_reason, "不是社团成员")
+
+    async def test_reason_may_contain_spaces_and_newlines(self):
+        await self.reject_it(f"{FLAG} 填的 ID 是\n另一个人的")
+        # 换行会被折成单行，免得打断推送与审计。
+        self.assertEqual(self.pending().rejected_reason, "填的 ID 是 另一个人的")
+
+    async def test_reason_is_not_recorded_when_the_reject_never_landed(self):
+        from nonebot.adapters.onebot.v11 import ActionFailed
+        self.bot = FakeBot(error=ActionFailed(retcode=100, data=None))
+        await self.reject_it(f"{FLAG} 理由")
+        self.assertIs(self.pending().state, PendingState.PENDING)
+        self.assertIsNone(self.pending().rejected_reason)
+
     async def test_reject_sends_a_definite_no_and_records_it(self):
         text = await self.reject_it()
         self.assertEqual(self.bot.admitted,

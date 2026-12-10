@@ -264,7 +264,7 @@ def _review_text(config, record, *, note, assurance=None):
     # 把两条命令写出来：被推送渠道的配置本身就是信任锚点——能看见这条推送的人
     # 就是该由他处理的人；能不能执行由 OBLP 决定，不由 QQ 的管理员额度决定。
     lines.append(f"批准：#gjoinpass {record.flag}")
-    lines.append(f"拒绝：#gjoinreject {record.flag}")
+    lines.append(f"拒绝：#gjoinreject {record.flag} [理由]")
     return "\n".join(lines)
 
 
@@ -489,13 +489,21 @@ async def run_joinpass(bot, event, flag, *, store=None, config_store=None, bindi
     return _outcome_text(results)
 
 
-async def run_joinreject(bot, event, flag, *, store=None, authorizer=None) -> str:
-    """人工拒绝一条 QQ 入群申请。不碰 VRChat。"""
+async def run_joinreject(bot, event, text, *, store=None, authorizer=None) -> str:
+    """人工拒绝一条 QQ 入群申请。不碰 VRChat。
+
+    `text` 是 `<申请标识> [理由]`。理由可选，但**记下来比不记有用**：拒绝之后这条
+    申请就只剩一个状态，谁拒的、为什么拒，不写就彻底没有了。理由原样存进申请记录，
+    也进审计。
+    """
     target = store if store is not None else admission_store
     check = authorizer if authorizer is not None else _authorizer()
-    flag = str(flag or "").strip()
+    parts = str(text or "").split(maxsplit=1)
+    flag = parts[0] if parts else ""
+    # 换行会把推送与审计行打断，统一折成单行。
+    reason = " ".join(parts[1].split()) if len(parts) > 1 else ""
     if not flag:
-        return "用法：#gjoinreject <申请标识>（推送文案里那串）"
+        return "用法：#gjoinreject <申请标识> [理由]（申请标识是推送文案里那串）"
     record = target.get_pending(flag)
     if record is None:
         return "没有这条申请，或已被清理"
@@ -518,13 +526,17 @@ async def run_joinreject(bot, event, flag, *, store=None, authorizer=None) -> st
         return f"拒绝失败：{error}"
     except Exception as error:
         # 分不清有没有生效：保留认领，禁止重放。
-        target.update_claimed(flag, token, observation="reject_outcome_unknown")
+        target.update_claimed(flag, token, observation="reject_outcome_unknown",
+                              rejected_reason=reason or None)
         return f"拒绝结果未知，未重试：{error}"
     target.update_claimed(flag, token, state=PendingState.REJECTED,
-                          disposition="manual_command")
+                          disposition="manual_command",
+                          rejected_reason=reason or None)
     audit_admission("review", flag=record.flag, qq_group=record.qq_group_id,
-                    qq_user=record.qq_user, detail="人工拒绝")
-    return f"已拒绝 QQ {record.qq_user}（群 {record.qq_group_id}）"
+                    qq_user=record.qq_user,
+                    detail="人工拒绝" + (f"：{reason}" if reason else ""))
+    return (f"已拒绝 QQ {record.qq_user}（群 {record.qq_group_id}）"
+            + (f"\n理由：{reason}" if reason else ""))
 
 
 def _needs_attention(store, admission, sub_type):

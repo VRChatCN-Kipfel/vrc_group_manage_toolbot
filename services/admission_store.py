@@ -36,7 +36,8 @@ ENTRY_PATHS = frozenset({"auto", "manual", "invite", "unknown"})
 
 # update_claimed 允许改哪些字段。白名单而不是 setattr 任意：写错字段名
 # 应当当场报错，而不是"什么都没改"却返回 True。
-_CLAIMED_FIELDS = frozenset({"state", "observation", "disposition", "approved_at", "claim"})
+_CLAIMED_FIELDS = frozenset({"state", "observation", "disposition", "approved_at",
+                             "claim", "rejected_reason"})
 
 # 从"我们批准"到"VRChat 侧真的入群"的合理间隔。超过这个窗口的 joined_at
 # 不再关联到那条申请——关联错比不关联更糟。
@@ -58,6 +59,9 @@ class PendingRequest:
     observation: Optional[str] = None     # superseded / expired 时留下"我们没看到结果"
     disposition: Optional[str] = None
     claim: Optional[Dict] = None          # {token, claimed_at, claimed_by}
+    # 人工拒绝的理由。只有 `#gjoinreject` 会写：拒绝之后这条申请就只剩一个状态，
+    # 谁拒的、为什么拒，不记下来就彻底没有了。
+    rejected_reason: Optional[str] = None
 
     def __post_init__(self):
         if not isinstance(self.state, PendingState):
@@ -109,6 +113,7 @@ def _pending_to_dict(record):
         "state": record.state.value, "approved_at": record.approved_at,
         "observation": record.observation, "disposition": record.disposition,
         "claim": dict(record.claim) if record.claim else None,
+        "rejected_reason": record.rejected_reason,
     }
 
 
@@ -132,7 +137,8 @@ def _pending_from_dict(raw):
         review_channel=list(raw.get("review_channel") or []),
         state=PendingState(raw["state"]),
         approved_at=raw.get("approved_at"), observation=raw.get("observation"),
-        disposition=raw.get("disposition"), claim=claim)
+        disposition=raw.get("disposition"), claim=claim,
+        rejected_reason=raw.get("rejected_reason"))
 
 
 def _admission_to_dict(record):
