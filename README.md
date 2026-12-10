@@ -19,53 +19,68 @@
 
 ## 安装
 
-本仓库本身是一个 NoneBot 插件包（仓库根即包根，含 `__init__.py`）。三种使用方式按需选择。
+本仓库是一个 NoneBot 插件包（仓库根即包根），以下是**注意事项**：
 
-### 方式一：nb-cli 安装（推荐）
+> **不要把本插件用 `pip install` / `nb plugin install` 装进环境。** 
+> 包根 `__init__.py` 用绝对路径加载 `plugins/` 下的子插件，而 NoneBot 的 
+> `path_to_module_name` 以**当前工作目录**为基准推导模块名：包一旦落到 
+> `site-packages`，就会抛 `ValueError: ... is not in the subpath of ...`； 
+> 该异常会被 NoneBot 捕获成一条日志，最终表现为「启动成功、但没有任何命令」。 
+> 结论：**依赖用 pip 装，插件本体靠目录加载。** 
 
-在**你的 NoneBot 项目目录**下执行，`nb-cli` 会自动装好依赖并写入加载列表：
+### 第 1 步：把源码放进你的项目
 
-```bash
-# 从 git 安装（指定分支）
-nb plugin install -- "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
+目标位置：`<你的 NoneBot 运行目录>/plugins/vrc_group_manage_toolbot`。三种取法按需选一。
 
-# 或从本地路径安装（可继续改代码）
-nb plugin install -- "-e" "/path/to/vrc_group_manage_toolbot"
-```
+#### 方式一：git clone（推荐）
 
-`--` 之后的参数会原样透传给 pip。安装完成后，宿主仍需在 `bot.py` 中
-`nonebot.load_plugin("vrc_group_manage_toolbot")`，或在 `pyproject.toml` 的
-`[tool.nonebot.plugins]` 里声明。
-
-### 方式二：pip 安装
+目录名天然正确，之后可 `git pull` 更新：
 
 ```bash
-pip install "git+https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git@master"
-# 或本地可编辑安装
-pip install -e /path/to/vrc_group_manage_toolbot
+cd <你的 NoneBot 项目>/plugins && git clone -b master https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git
 ```
 
-依赖由包的 `pyproject.toml` 声明，pip 会自动安装（含 OBLP）。
+#### 方式二：git submodule
 
-### 方式三：作为 git 子模块引入
-
-适合需要跟随上游更新、或与其他自研插件共存的场景：
+适合希望宿主 git 记录插件版本、并与其他自研插件共存的场景：
 
 ```bash
-git submodule add -b master \
-  https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git \
-  vrc_group_manage_toolbot
+cd <你的 NoneBot 项目> && git submodule add -b master https://github.com/VRChatCN-Kipfel/vrc_group_manage_toolbot.git plugins/vrc_group_manage_toolbot
 ```
 
-子模块目录名就是包名，宿主可直接 `nonebot.load_plugin("vrc_group_manage_toolbot")`。
-注意宿主的**工作目录必须在子模块的父级**，否则 NoneBot 推导出的模块名会缺少包前缀，
-导致包内相对导入失败（这是 `path_to_module_name` 基于 cwd 计算导致的）。
+#### 方式三：Download ZIP
 
-### 手动安装依赖（不使用 pip 安装时）
+不想装 git 时可用。解压后**必须先把目录重命名为 `vrc_group_manage_toolbot`**——ZIP 解出的目录名是「仓库名-分支名」，带连字符，与模块名对不上；重命名后再放进 `plugins/`。
+
+ZIP 不含 `.git`，升级只能下载新版覆盖；覆盖前先备份 `config/vrc_toolbot/`（运行期配置副本）与 `data/`。
+
+### 第 2 步：用 pip 装依赖
 
 ```bash
-pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter-onebot>=2.4.6" "nonebot-plugin-localstore>=0.7.4" nonebot-plugin-htmlkit "nonebot-plugin-apscheduler>=0.5.0" "nonebot-plugin-onebot-luckperms>=0.2.3,<0.3"
+cd <你的 NoneBot 项目> && pip install -e ./plugins/vrc_group_manage_toolbot
 ```
+
+### 第 3 步：在 pyproject.toml 里声明加载
+
+插件加载交给宿主的 `pyproject.toml`， 
+宿主声明 `plugin_dirs = ["plugins"]`（`nb create` 生成的新格式项目默认就有）： 
+**无需任何额外声明**，`plugins/` 下的本插件及其 6 个子插件会被自动发现。
+
+没有 `plugin_dirs` 时，在 `[tool.nonebot.plugins]` 里显式声明：
+
+```toml
+# pyproject.toml
+[tool.nonebot.plugins]
+"@local" = ["plugins.vrc_group_manage_toolbot"]
+```
+
+生效前提：宿主入口要调用 `nonebot.load_from_toml("pyproject.toml")`（见下节「启动」；用 `nb run` 且项目里没有 `bot.py` 时，nb-cli 会自己生成等价入口）。
+
+> ⚠️ `plugin_dirs` 与本表**不要同时覆盖同一个插件**：实测会抛
+> `RuntimeError: Plugin already exists: vrc_group_manage_toolbot`。
+> ⚠️ 只有宿主入口仍在用 `nonebot.load_plugin(...)` 硬编码时才需要写模块名（`nonebot.load_plugin("plugins.vrc_group_manage_toolbot")`）——与 pyproject 声明二选一。
+> 若把源码放在项目根（`<你的 NoneBot 项目>/vrc_group_manage_toolbot`）而不是 `plugins/` 下，模块名没有 `plugins.` 前缀，换成 `vrc_group_manage_toolbot` 即可。
+> **唯一硬约束：包目录必须位于宿主的运行根（当前工作目录）之下。**
 
 ---
 
@@ -73,7 +88,7 @@ pip install "nonebot2[aiohttp,fastapi,httpx,websockets]>=2.5.0" "nonebot-adapter
 
 ### 配置环境变量
 
-复制 `.env.example` 为 `.env`（放在**宿主的运行根目录**），填写：
+复制 `.env.example` 为 `.env`（放在**宿主的运行根目录**），至少填写以下配置项：
 
 ```ini
 # VRChat API 凭据
@@ -83,31 +98,26 @@ VRC_PASSWORD="你的VRChat密码"
 # Bot 管理员 QQ 号
 SUPERUSERS=["你的QQ号"]
 
-# 命令前缀（QQ 内 / 会被转成表情，建议用 #）
-COMMAND_START=["#", "!", ""]
-
-# Bot 昵称（用于 @Bot 触发）
-NICKNAME=["Bot昵称"]
+# 命令前缀（QQ 内 / 会被转成表情，建议用 #；不要包含空串 ""）
+COMMAND_START=["#", "!"]
 ```
 
-配置官方 LuckPerms 服务及 OBLP 连接，参见 [配置指南](CONFIG_GUIDE.md)。SUPERUSERS 只引导权限管理授权，不自动开放业务节点。
+其余可选项（`ONEBOT_ACCESS_TOKEN`、`LOG_LEVEL`、`LOCALSTORE_USE_CWD`、`APSCHEDULER_AUTOSTART` 等）连同说明见 [`.env.example`](.env.example)。有两项容易踩：
+
+- **`NICKNAME` 不需要配**：本插件命令靠 `#` 前缀命中，配成 `[""]` 会把每条纯文本消息标成 `to_me`，误触发宿主里按 `to_me` 判定的其他插件；
+- **`VRC_REQUEST_DELAY` 暂未生效**：只在配置层解析，没有任何消费方。
+
+`SUPERUSERS` 的值必须是带引号的字符串数组；留空要写 `[]`，不要写 `[""]`（OBLP 的启动校验会因它不是 QQ 号而中止启动）。
+
+配置官方 LuckPerms 服务及 OBLP 连接，完整配置参见 [配置指南](CONFIG_GUIDE.md)。SUPERUSERS 只引导权限管理授权，不自动开放业务节点。
 
 `.env` 与 `data/`、`config/` 的位置由 localstore 决定（默认在运行根的对应子目录；
 `LOCALSTORE_USE_CWD=true` 时跟随当前工作目录）。插件升级不会覆盖用户配置：
 首次运行从包内模板复制到用户配置目录，之后由用户维护。
 
-### 启动
+### 启动（在你自己的项目里）
 
-**独立运行**（本仓库自带调试入口）：
-
-```bash
-python bot.py
-```
-
-该入口会先把工作目录上移到父级再初始化，以保证 NoneBot 正确推导插件模块名。
-若你的部署方式是把本仓库直接 clone 成项目目录，从仓库根执行即可。
-
-**作为宿主插件运行**：宿主在 `bot.py` 中加载即可：
+本插件不接管宿主的入口文件：**插件加载由 `pyproject.toml` 控制**（见第 3 步），入口只负责初始化与适配器注册：
 
 ```python
 import nonebot
@@ -117,22 +127,33 @@ nonebot.init()
 driver = nonebot.get_driver()
 driver.register_adapter(Adapter)
 
-nonebot.load_plugin("vrc_group_manage_toolbot")
+nonebot.load_from_toml("pyproject.toml")  # 插件加载在这里读声明
+
 app = nonebot.get_app()
 
 if __name__ == "__main__":
     nonebot.run()
 ```
 
-插件包根 `__init__.py` 已完成：`require` 三个库插件、用 `load_plugins` 加载
-`plugins/` 下的 6 个子插件、注册 VRC WebSocket 启停与资源关闭顺序的钩子。
-宿主不需要再写任何生命周期代码。
+注意 `nonebot.load_from_toml` 只读 `[tool.nonebot]` 下的 `plugins` / `plugin_dirs`，**不注册适配器**——适配器仍由上面的 `driver.register_adapter(...)` 完成。若宿主用 `nb run` 且项目里没有 `bot.py`，nb-cli 会按 `pyproject.toml` 生成等价入口，无需手写。
 
-ASGI 部署可使用 `bot:app`，同样必须以正确的运行根作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
+插件包根 `__init__.py` 已完成：`require` 三个库插件（localstore / apscheduler / onebot-luckperms）、用 `load_plugins` 加载 `plugins/` 下的 6 个子插件、注册 VRC WebSocket 启停与资源关闭顺序的钩子。宿主不需要再写任何生命周期代码。
+
+ASGI 部署可使用 `bot:app`，同样必须以宿主项目根作为工作目录。插件加载失败时入口会报错退出，不继续启动缺少功能的机器人。
 
 调度器启停由 `nonebot-plugin-apscheduler` 管理，默认 `APSCHEDULER_AUTOSTART=true`；若设为 `false`，调度器不会自动运行。
 
 看到 `Uvicorn running on http://127.0.0.1:40796` 表示服务器已启动，监听地址以实际环境配置为准。
+
+### 本地调试入口（仅本仓库开发用）
+
+仓库根的 `bot.py` 只是贡献者调试入口，**不属于用户部署路径**，也不要拷进你自己的项目：
+
+```bash
+python bot.py
+```
+
+该入口会先把工作目录上移到仓库父级，再 `nonebot.init()`——NoneBot 按「路径相对当前工作目录」推导插件模块名，不上移就会把子插件识别成 `plugins.xxx`，导致包内相对导入越界。正因为 cwd 在父级，它加载插件用的是 `nonebot.load_plugin("vrc_group_manage_toolbot")`（没有 `plugins.` 前缀），与用户侧 pyproject 里的写法不同，别照抄。cwd 同时决定 `.env` 与 localstore 的数据目录，因此上移后它们落在父目录下，与「以本包为插件运行」的语义一致。
 
 ### 配置 NapCatQQ
 
@@ -313,7 +334,7 @@ bot 会把 VRChat 侧的**群相关通知**转发到绑定了该群的 QQ 群。
 ```text
 vrc_group_manage_toolbot/     # 仓库根 = 插件包根（目录名即包名）
 ├── __init__.py             # 包入口：require 库插件 + 加载子插件 + 生命周期钩子
-├── bot.py                  # 独立运行入口（仅调试用，宿主不需要它）
+├── bot.py                  # 本地调试入口（仅开发用，宿主不需要它）
 ├── pyproject.toml          # 包元数据与依赖声明
 ├── .env.example            # 配置模板
 │
