@@ -108,3 +108,23 @@ class TriggerKind(str, Enum):
     GROUP_REQUEST = "group_request"
     GROUP_INCREASE = "group_increase"
     GROUP_DECREASE = "group_decrease"
+
+
+class StepKind(str, Enum):
+    """一次准入要执行的步骤类型。一个角色一步，不是整个列表一步。"""
+
+    QQ_ADMIT = "qq_admit"
+    ROLE_ADD = "role_add"
+    ROLE_REMOVE = "role_remove"
+
+
+class DepLevel(str, Enum):
+    """前置步骤要满足到哪一档。
+
+    两档必须分开：合成一档会让"加角色失败"连带把"减角色"也跳过，而减一个角色
+    根本不需要加成功；反过来，加的结果**未知**时读回的 before/after 已不可信，
+    必须跳过减。
+    """
+
+    MUST_SUCCEED = "must_succeed"
+    MUST_BE_KNOWN = "must_be_known"

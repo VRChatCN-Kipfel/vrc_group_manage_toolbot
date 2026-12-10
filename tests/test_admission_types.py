@@ -140,6 +140,10 @@ class AdmissionConfigTests(unittest.TestCase):
                     self.GroupConfig(qq_group_id="1", auto_roles=value)
         accepted = self.GroupConfig(qq_group_id="1", auto_roles={"add": ["grol_aaa"], "remove": []})
         self.assertEqual(accepted.auto_roles["add"], ["grol_aaa"])
+        # 长度下界要卡在 `grol_` 之后至少一个字符：`grol_a` 是最短的合法 ID。
+        self.assertEqual(self.GroupConfig(
+            qq_group_id="1", auto_roles={"add": ["grol_a"], "remove": []}
+        ).auto_roles["add"], ["grol_a"])
 
     def test_review_channel_accepts_only_group_numbers(self):
         config = self.GroupConfig(qq_group_id="1", review_channel=["123456"])

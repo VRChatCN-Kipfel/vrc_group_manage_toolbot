@@ -53,7 +53,7 @@ def _is_role_id(value) -> bool:
     ——两处各写一份迟早会不一致。
     """
     return (isinstance(value, str) and value.startswith("grol_")
-            and 6 < len(value) <= 134 and not any(c.isspace() for c in value))
+            and 5 < len(value) <= 133 and not any(c.isspace() for c in value))
 
 
 # 保留历史功能启用默认值，不把历史 permission 等级翻译成授权。
