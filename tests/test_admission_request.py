@@ -202,6 +202,13 @@ class GatingTests(RequestTestCase):
         self.assertIsNone(self.pending())
         self.assertEqual(self.bot.sent, [])
 
+    async def test_bot_invitation_is_not_a_join_request(self):
+        """sub_type=invite 是有人邀请本 bot 进群，不是谁在申请入群。"""
+        self.assertEqual(await self.handle(event=request_event("", sub_type="invite")), [])
+        self.assertIsNone(self.pending())
+        self.assertEqual(self.bot.admitted, [])
+        self.assertEqual(self.bot.sent, [])
+
     async def test_duplicate_flag_is_ignored(self):
         await self.handle()
         before = len(self.store._pending)

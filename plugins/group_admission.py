@@ -133,6 +133,10 @@ async def process_request(bot, event, *, store=None, config_store=None, bindings
     reader = read_member if read_member is not None else _read_member
 
     qq_group_id, qq_user = str(event.group_id), str(event.user_id)
+    if str(getattr(event, "sub_type", "add")) != "add":
+        # 只有 sub_type=add 是"有人申请入群"。"invite" 是有人邀请本 bot 进群，
+        # 批准它等于让 bot 自己进群，不是准入。这里不建申请记录，也不答复。
+        return []
     config = configs.get(qq_group_id)
     if not config.admission_enabled:
         return []
@@ -800,6 +804,7 @@ async def run_joinlog(bot, event, text, message=None, *, store=None, config_stor
       谁就能处理。`#gjoinpass` 用的是同一条规矩。
     - 按 QQ 号查：QQ 号可以枚举，所以必须按范围限制。只查本群，以及把本群配成
       `review_channel` 的那些群。
+    - 标识优先：标识可能本身就是纯数字，所以先按标识查，查不到才当 QQ 号。
     """
     target = store if store is not None else admission_store
     configs = config_store if config_store is not None else group_config_store
@@ -809,11 +814,16 @@ async def run_joinlog(bot, event, text, message=None, *, store=None, config_stor
         return denial
     token = str(text or "").strip()
     at_qq = extract_at_qq(message) if message is not None else None
-    who = at_qq or (token if token.isdecimal() else None)
-    if who:
-        return "\n".join(_person_lines(target, configs, event, who))
+    if at_qq:
+        return "\n".join(_person_lines(target, configs, event, at_qq))
     if not token:
         return "用法：#gjoinlog <申请标识>，或 #gjoinlog @某人"
+    # 申请标识常常就是一串纯数字。它本身就是凭据，不能因为"看起来像 QQ 号"
+    # 就被挤到按人查询那条路上。先按标识查一次：真的存在就按标识答。
+    if target.get_pending(token) is not None:
+        return "\n".join(_flag_lines(target, token))
+    if token.isdecimal():
+        return "\n".join(_person_lines(target, configs, event, token))
     return "\n".join(_flag_lines(target, token))
 
 

@@ -207,6 +207,11 @@ class LogTests(QueryCase):
     async def test_unknown_flag_is_reported(self):
         self.assertIn("没有这条申请", await self.logging("nope"))
 
+    async def test_numeric_flag_is_looked_up_as_a_flag(self):
+        """标识可能就是纯数字：这条申请存在时，就不能把它当 QQ 号去查。"""
+        self.put_pending("123456", qq_user="77777")
+        self.assertIn("原始回答", await self.logging("123456"))
+
     async def test_rejected_reason_is_visible(self):
         self.put_pending("f1")
         self.store.get_pending("f1").rejected_reason = "不是社团成员"

@@ -161,21 +161,37 @@ async def _admit(index, step, intent, bot, store, token, clock):
         # 分不清"没发出去"还是"发出去了没回音"。记未知，禁止重放。
         return StepResult(index, step.kind, StepStatus.OUTCOME_UNKNOWN,
                           f"批准结果未知：{error}", None, clock()), None
-    if not await apply_transition(
+    try:
+        recorded = await apply_transition(
             "approval_ack", bot_id=str(getattr(bot, "self_id", "")),
             qq_group_id=intent.qq_group_id, qq_user=intent.qq_user,
             flag=intent.flag,
             payload={"token": token, "vrc_group_id": intent.vrc_group_id,
                      "vrc_user_id": intent.vrc_user_id,
                      "entry_path": "auto", "disposition": "auto"},
-            store=store, now=clock()):
+            store=store, now=clock())
+    except Exception as error:
+        # 批准已经发出去了。从这一刻起任何异常都不能演成"什么都没做成"——
+        # 那会让 execute 释放认领，允许重放一次可能已经生效的批准。
+        logger.warning(f"[Admission] {intent.flag} 批准后写记录失败：{error}")
+        return StepResult(index, step.kind, StepStatus.OUTCOME_UNKNOWN,
+                          f"批准已生效，但准入记录没写成（{error}），请核对；勿重放",
+                          None, clock()), None
+    if not recorded:
         # 批准这一步已经成功了，只是记录没建起来。所以这里是"结果未知"而不是
         # "失败"：QQ 那边人可能已经进来了。
         return StepResult(index, step.kind, StepStatus.OUTCOME_UNKNOWN,
                           "批准已生效，但准入记录没建立，请核对；勿重放", None, clock()), None
-    admission = store.find_admission(
-        intent.qq_group_id, intent.qq_user,
-        state={AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE})
+    try:
+        admission = store.find_admission(
+            intent.qq_group_id, intent.qq_user,
+            state={AdmissionState.AWAITING_JOIN, AdmissionState.ACTIVE})
+    except Exception as error:
+        # 记录可能已经写进去了（甚至已经落盘），只是没读回来。同样不许重放。
+        logger.warning(f"[Admission] {intent.flag} 批准后读记录失败：{error}")
+        return StepResult(index, step.kind, StepStatus.OUTCOME_UNKNOWN,
+                          f"批准已生效，但准入记录没读到（{error}），请核对；勿重放",
+                          None, clock()), None
     return StepResult(index, step.kind, StepStatus.SUCCEEDED, None, None, clock()), admission
 
 

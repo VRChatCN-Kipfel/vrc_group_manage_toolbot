@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pkg_ctx as _pkg_ctx
 
@@ -205,6 +206,21 @@ class AdmissionFailureTests(ExecTestCase):
         """结果未知：批准可能已经生效，认领留着，那是「别重放」的信号。"""
         self.bot = FakeBot(error=RuntimeError("socket closed"))
         await self.run_exec()
+        self.assertIsNotNone(self.store.get_pending(FLAG).claim)
+
+    async def test_record_failure_after_approval_keeps_the_claim(self):
+        """批准已经发出去了：写准入记录时出错，认领不能放回去——放回去就是允许重放。"""
+        original = exec_module.apply_transition
+
+        async def broken(action, **kwargs):
+            if action == "approval_ack":
+                raise RuntimeError("disk full")
+            return await original(action, **kwargs)
+
+        with patch.object(exec_module, "apply_transition", broken):
+            results = await self.run_exec()
+        self.assertIs(results[0].status, StepStatus.OUTCOME_UNKNOWN)
+        self.assertIn("准入记录", results[0].reason)
         self.assertIsNotNone(self.store.get_pending(FLAG).claim)
 
     async def test_config_change_before_any_step_releases_the_claim(self):
